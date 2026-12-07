@@ -118,6 +118,10 @@ if [ "$ACTION" = uninstall ]; then
     for u in $(systemctl list-units --all --plain --no-legend 'pvegw-dhcp@*' 2>/dev/null | awk '{print $1}'); do
         systemctl disable --now "$u" 2>/dev/null || true   # native DHCP instances (leases kept in /var/lib/pve-gateway)
     done
+    if [ -f /etc/network/interfaces.d/pve-gateway ]; then
+        rm -f /etc/network/interfaces.d/pve-gateway
+        echo "removed /etc/network/interfaces.d/pve-gateway (extra bridge addresses stay until the next reboot / ifreload)"
+    fi
     rm -f /etc/systemd/system/pvegw-dhcp@.service /etc/systemd/system/multi-user.target.wants/pvegw-dhcp@*.service
     systemctl daemon-reload
     echo "uninstalled (config left in /etc/pve-gateway)"
