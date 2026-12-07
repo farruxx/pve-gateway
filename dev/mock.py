@@ -10,6 +10,7 @@ and CLI commands (status / test / debug / flush / mock ...) all see the same thi
 """
 import base64
 import hashlib
+import ipaddress
 import urllib.parse
 import json
 import os
@@ -51,6 +52,13 @@ SCENARIOS = {
     "forward-drop": "set FORWARD policy to DROP",
     "pvefw-first": "move pve-firewall's jump above ours in FORWARD",
     "foreign-dnat": "insert someone else's DNAT rule at the top of PREROUTING",
+    "dhcp-port-busy": "another DHCP server (isc-dhcp-server) listens on UDP 67 on all interfaces",
+    "rogue-dhcp": "a second DHCP server (a forgotten router VM) answers on vmbr1 - shows up in Check for other DHCP servers",
+    "ip-conflict": "another device (a forgotten router) answers ARP for 10.10.20.254 on vmbr1",
+    "net-drift": "a network reload (ifreload -a) drops the addresses pve-gateway added to bridges (the watchdog adds them back)",
+    "no-ifupdown2": "the host has classic ifupdown instead of ifupdown2 (interfaces.d is not used for bridge addresses)",
+    "dns-port-busy": "another DNS server (named) listens on port 53 on all addresses",
+    "nat-foreign-overlap": "add an SDN-style SNAT for 10.20.30.0/24 out of vmbr0 to POSTROUTING (the sample host already masquerades 10.10.10.0/24 there)",
     "traffic": "simulate a burst of incoming connections on all rules",
     "nginx-stopped": "stop nginx (domains stop answering)",
     "nginx-test-fails": "make the next `nginx -t` fail (shows the automatic rollback)",
@@ -61,6 +69,12 @@ SCENARIOS = {
     "pvefw-no-http": "Proxmox firewall enabled without a rule accepting HTTP/HTTPS",
     "no-fail2ban": "fail2ban is not installed (use the Install button)",
     "no-wireguard": "wireguard-tools is not installed (use the Install button)",
+    "wg-up-fails": "the next WireGuard start fails like the 2026-12-02 incident (RTNETLINK answers: File exists, exit 2)",
+    "wg-no-module": "the wireguard kernel module is missing (tunnels can't start)",
+    "wg-strip-fails": "wg-quick strip fails (peer changes on a running tunnel must not be applied blindly)",
+    "wg-port-busy": "another program (openvpn) listens on UDP 51821",
+    "wg-unmanaged": "a hand-made WireGuard interface wg1 (not managed by pve-gateway) is running",
+    "wg-down": "every WireGuard interface disappears (systemd still says active) - for auto-recovery",
     "dnat-80": "another tool's iptables rule forwards ports 80/443 to a firewall VM instead of the host's nginx",
     "nginx-outdated": "a security update for nginx is waiting in apt (Debug shows it)",
     "no-stream-module": "nginx without its stream module (PROXY protocol port rules need: apt install libnginx-mod-stream)",
@@ -476,6 +490,18 @@ server {
                 flt["FORWARD"] = ["-j PVEFW-FORWARD"] + [r for r in flt["FORWARD"] if r != "-j PVEFW-FORWARD"]
             elif name == "foreign-dnat":
                 nat["PREROUTING"].insert(0, "-p tcp -m tcp --dport 8443 -j DNAT --to-destination 10.10.10.99:443")
+            elif name in ("dhcp-port-busy", "rogue-dhcp"):
+                st.setdefault("dhcp", {})["port_busy" if name == "dhcp-port-busy" else "rogue"] = True
+            elif name == "ip-conflict":
+                st["arp_conflict"] = {"10.10.20.254": "00:0c:29:5a:11:fe"}
+            elif name == "net-drift":
+                st["addrs"] = {}
+            elif name == "no-ifupdown2":
+                st["no_ifupdown2"] = True
+            elif name == "dns-port-busy":
+                st["dns_busy"] = True
+            elif name == "nat-foreign-overlap":
+                nat["POSTROUTING"].append("-s 10.20.30.0/24 -o vmbr0 -j SNAT --to-source 192.168.1.50")
             elif name == "traffic":
                 self._bump(st, burst=True)
             elif name == "nginx-stopped":
@@ -504,6 +530,26 @@ server {
                                          % HOST_IP)
             elif name == "no-wireguard":
                 st["wg"] = {"installed": False, "up": []}
+            elif name == "wg-up-fails":
+                st["wg"]["fail_next_up"] = True
+            elif name == "wg-no-module":
+                st["wg"]["no_module"] = True
+            elif name == "wg-strip-fails":
+                st["wg"]["strip_fails"] = True
+            elif name == "wg-port-busy":
+                st["wg"]["port_busy"] = True
+            elif name == "wg-unmanaged":
+                path = self.path_for("/etc/wireguard/wg1.conf")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write("[Interface]\nAddress = 10.98.0.1/24\nListenPort = 51900\nPrivateKey = %s\n"
+                            % base64.b64encode(os.urandom(32)).decode())
+                st["wg"]["up"] = [n for n in st["wg"]["up"] if n != "wg1"] + ["wg1"]
+                st["wg"]["foreign"] = ["wg1"]
+            elif name == "wg-down":
+                for n in st["wg"]["up"]:
+                    st["wg"].setdefault("routes", {}).pop(n, None)
+                st["wg"]["up"] = [n for n in st["wg"]["up"] if n in st["wg"].get("foreign", [])]
             elif name == "no-dnsmasq":
                 self._sdn(st)["dnsmasq"] = False
             elif name == "no-sdn":
@@ -555,6 +601,12 @@ server {
             c = st["counters"].setdefault("nat|PVEGW_PRE|" + rule, [0, 0])
             c[0] += pk
             c[1] += pk * random.randint(52, 1400)
+        if self._hooked(st, "nat", "POSTROUTING", "PVEGW_POST"):  # guests opening connections to the internet
+            for rule in st["tables"]["nat"]["chains"].get("PVEGW_POST", []):
+                if "gw:nat:" in rule and (burst or random.random() < 0.5):
+                    c = st["counters"].setdefault("nat|PVEGW_POST|" + rule, [0, 0])
+                    c[0] += random.randint(5, 40) if burst else random.randint(1, 3)
+                    c[1] += c[0] and random.randint(60, 600)
 
     def c_iptables(self, st, a, data):
         if a == ["--version"]:
@@ -677,6 +729,8 @@ server {
                 chains[m.group(1)].append(m.group(2))
         if table is not None:
             return 1, "iptables-restore: COMMIT expected at line %d" % (n + 1), False
+        if "--test" in a or "-t" in a:  # parse only
+            return 0, "", False
         st.clear()
         st.update(new)
         return 0, "", True
@@ -686,6 +740,40 @@ server {
         return 0, "message: There is no subscription key\nserverid: 0123456789ABCDEF0123456789ABCDEF\nstatus: notfound", False
 
     def c_ip(self, st, a, data):
+        w = st["wg"]
+        if "link" in a and "show" in a:
+            name = a[-1]
+            if name in w["up"]:
+                flags = "POINTOPOINT,NOARP" + ("" if name in w.get("admin_down", []) else ",UP,LOWER_UP")
+                return 0, ("12: %s: <%s> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\"
+                           "    link/none" % (name, flags)), False
+            if name in ("vmbr0", "vmbr1", "enp3s0", "lo"):
+                return 0, "2: %s: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500" % name, False
+            return 1, 'Device "%s" does not exist.' % name, False
+        if "route" in a and ("replace" in a or "del" in a):
+            dev, net = a[a.index("dev") + 1], a[a.index("replace" if "replace" in a else "del") + 1]
+            if dev not in w["up"]:
+                return 1, 'Cannot find device "%s"' % dev, False
+            r = w.setdefault("routes", {}).setdefault(dev, [])
+            if "replace" in a and net not in r:
+                r.append(net)
+            elif "del" in a:
+                if net not in r:
+                    return 2, "RTNETLINK answers: No such process", False
+                r.remove(net)
+            return 0, "", True
+        if "route" in a and "show" in a and "dev" in a:
+            dev = a[a.index("dev") + 1]
+            if dev not in w["up"]:
+                return 1, 'Cannot find device "%s"' % dev, False
+            addr = self._wg_addr(dev)
+            out = []
+            if addr:
+                itf = ipaddress.ip_interface(addr)
+                out.append("%s proto kernel scope link src %s" % (itf.network, itf.ip))
+            out += ["%s scope link" % n.replace("/32", "") if n.endswith("/32") else "%s scope link" % n
+                    for n in w.get("routes", {}).get(dev, [])]
+            return 0, "\n".join(out), False
         if "-6" in a and "addr" in a:
             return 0, "\n".join(["lo               UNKNOWN        ::1/128",
                                  "vmbr0            UP             fe80::be24:11ff:fe00:1/64",
@@ -707,23 +795,47 @@ server {
             if ip.startswith("192.168.1."):
                 return 0, "%s dev vmbr0 src %s uid 0 \n    cache " % (ip, HOST_IP), False
             return 0, "%s via 192.168.1.1 dev vmbr0 src %s uid 0 \n    cache " % (ip, HOST_IP), False
+        if "addr" in a and ("add" in a or "del" in a):
+            dev, cidr = a[a.index("dev") + 1], a[a.index("add" if "add" in a else "del") + 1]
+            if dev not in ("vmbr0", "vmbr1", "enp3s0"):
+                return 1, 'Cannot find device "%s"' % dev, False
+            extra = st.setdefault("addrs", {}).setdefault(dev, [])
+            if "add" in a:
+                if cidr in extra or cidr.split("/")[0] in (HOST_IP, BRIDGE_IP):
+                    return 2, "RTNETLINK answers: File exists", False
+                extra.append(cidr)
+            else:
+                if cidr not in extra:
+                    return 2, "RTNETLINK answers: Cannot assign requested address", False
+                extra.remove(cidr)
+            return 0, "", True
         if "addr" in a:
-            return 0, "\n".join([
+            extra = st.get("addrs", {})
+            lines = [
                 "lo               UNKNOWN        127.0.0.1/8",
-                "enp3s0           UP             ",
-                "vmbr0            UP             %s/24" % HOST_IP,
-                "vmbr1            UP             %s/24" % BRIDGE_IP,
+                "enp3s0           UP             " + " ".join(extra.get("enp3s0", [])),
+                "vmbr0            UP             %s/24 %s" % (HOST_IP, " ".join(extra.get("vmbr0", []))),
+                "vmbr1            UP             %s/24 %s" % (BRIDGE_IP, " ".join(extra.get("vmbr1", []))),
             ] + ["%-16s UP             %s" % (v, a) for v, a, n in self._sdn_addrs(st)] + [
                 "tap100i0         UNKNOWN        ",
                 "veth101i0@if2    UP             ",
-            ]), False
+            ] + ["%-16s UNKNOWN        %s" % (n, self._wg_addr(n)) for n in w["up"]]
+            if "dev" in a:
+                dev = a[a.index("dev") + 1]
+                lines = [l for l in lines if l.split()[:1] == [dev]]
+                if not lines:
+                    return 1, 'Device "%s" does not exist.' % dev, False
+            return 0, "\n".join(l.rstrip() for l in lines), False
         if "route" in a:
             return 0, "\n".join([
                 "default via 192.168.1.1 dev vmbr0 proto kernel onlink",
                 "10.10.10.0/24 dev vmbr1 proto kernel scope link src %s" % BRIDGE_IP,
                 "192.168.1.0/24 dev vmbr0 proto kernel scope link src %s" % HOST_IP,
                 "192.168.50.0/24 via 10.10.10.254 dev vmbr1",
-            ] + ["%s dev %s proto kernel scope link src %s" % (n, v, a.split("/")[0]) for v, a, n in self._sdn_addrs(st)]), False
+            ] + ["%s dev %s proto kernel scope link src %s" % (n, v, a.split("/")[0]) for v, a, n in self._sdn_addrs(st)]
+                + ["%s dev %s proto kernel scope link src %s" % (ipaddress.ip_interface(self._wg_addr(n)).network, n,
+                                                                  self._wg_addr(n).split("/")[0]) for n in w["up"] if self._wg_addr(n)]
+                + ["%s dev %s scope link" % (r, n) for n in w["up"] for r in w.get("routes", {}).get(n, [])]), False
         return 1, "(mock) unsupported ip call", False
 
     def c_ping(self, st, a, data):
@@ -739,6 +851,22 @@ server {
     def c_ss(self, st, a, data):
         procs = "p" in (a[0] if a else "")
         lines = list(SS_LINES)
+        lines += [("udp", "UNCONN", "0.0.0.0:%d" % self._wg_port(n), "") for n in st["wg"]["up"]]
+        dn = st.get("dns", {})
+        for i, ip in enumerate(dn.get("listen", []) if dn.get("active") else []):
+            lines += [("udp", "UNCONN", "%s:53" % ip, 'users:(("dnsmasq",pid=4300,fd=%d))' % (4 + 2 * i)),
+                      ("tcp", "LISTEN", "%s:53" % ip, 'users:(("dnsmasq",pid=4300,fd=%d))' % (5 + 2 * i))]
+        lines.append(("udp", "UNCONN", "127.0.0.53%lo:53", 'users:(("systemd-resolve",pid=612,fd=13))'))
+        if st.get("dns_busy"):
+            lines += [("udp", "UNCONN", "0.0.0.0:53", 'users:(("named",pid=930,fd=512))'),
+                      ("tcp", "LISTEN", "0.0.0.0:53", 'users:(("named",pid=930,fd=513))')]
+        d = st.get("dhcp", {})
+        lines += [("udp", "UNCONN", "0.0.0.0%%%s:67" % b, 'users:(("dnsmasq",pid=%d,fd=4))' % (4100 + i))
+                  for i, (b, u) in enumerate(sorted(d.get("units", {}).items())) if u.get("active")]
+        if d.get("port_busy"):
+            lines.append(("udp", "UNCONN", "0.0.0.0:67", 'users:(("dhcpd",pid=902,fd=7))'))
+        if st["wg"].get("port_busy"):
+            lines.append(("udp", "UNCONN", "0.0.0.0:51821", 'users:(("openvpn",pid=1777,fd=6))'))
         if st.get("nginx_active", True):
             lines += [("tcp", "LISTEN", "0.0.0.0:80", 'users:(("nginx",pid=3010,fd=6))'),
                       ("tcp", "LISTEN", "0.0.0.0:443", 'users:(("nginx",pid=3010,fd=8))')]
@@ -920,6 +1048,8 @@ server {
                                     % n for n in st["wg"]["up"]), False
             if a[1] not in st["wg"]["up"]:
                 return 1, "Unable to access interface: No such device", False
+            if a[2:] == ["listen-port"]:
+                return 0, str(self._wg_port(a[1])), False
             if a[2:] == ["dump"]:
                 conf = _read_text(self.path_for("/etc/wireguard/%s.conf" % a[1]))
                 port = re.search(r"ListenPort = (\d+)", conf)
@@ -936,26 +1066,121 @@ server {
             return 0, "interface: %s" % a[1], False
         return 1, "(mock) unsupported wg call", False
 
+    def _wg_conf(self, name):
+        return _read_text(self.path_for("/etc/wireguard/%s.conf" % name))
+
+    def _wg_port(self, name):
+        m = re.search(r"ListenPort = (\d+)", self._wg_conf(name))
+        return int(m.group(1)) if m else 51820
+
+    def _wg_addr(self, name):
+        m = re.search(r"^Address = (\S+)", self._wg_conf(name), re.M)
+        return m.group(1) if m else ""
+
+    def _wg_allowed(self, name):
+        return [x.strip() for m in re.findall(r"^AllowedIPs = (.+)$", self._wg_conf(name), re.M) for x in m.split(",")]
+
+    def _base_routes(self, st):
+        return ["192.168.1.0/24", "10.10.10.0/24", "192.168.50.0/24"] + [n for v, a_, n in self._sdn_addrs(st)]
+
+    def _wg_up(self, st, name):
+        """wg-quick up: like the real one, a failing step deletes the interface it just created."""
+        w = st["wg"]
+        conf = self._wg_conf(name)
+        if name in w["up"]:
+            return 1, "wg-quick: `%s' already exists" % name
+        if not conf:
+            return 1, "wg-quick: `/etc/wireguard/%s.conf' does not exist" % name
+        if w.get("no_module"):
+            return 2, ("[#] ip link add %s type wireguard\nError: Unknown device type.\n"
+                       "Unable to access interface: Protocol not supported\n[#] ip link delete dev %s" % (name, name))
+        steps = ["[#] ip link add %s type wireguard" % name, "[#] wg setconf %s /dev/fd/63" % name,
+                 "[#] ip -4 address add %s dev %s" % (self._wg_addr(name), name), "[#] ip link set mtu 1420 up dev %s" % name]
+        net = self._wg_addr(name)
+        taken = set(self._base_routes(st)) | {r for k, v in w.get("routes", {}).items() if k != name for r in v}
+        for n in self._wg_allowed(name):
+            steps.append("[#] ip -4 route add %s dev %s" % (n, name))
+            if w.pop("fail_next_up", False) or n in taken:
+                return 2, "\n".join(steps + ["RTNETLINK answers: File exists", "[#] ip link delete dev %s" % name])
+        w["up"].append(name)
+        w.setdefault("routes", {})[name] = [n for n in self._wg_allowed(name) if n != net]
+        return 0, "\n".join(steps)
+
     def c_wg_quick(self, st, a, data):
         if not st["wg"]["installed"]:
             return 127, "(mock) command not found: wg-quick", False
         verb, name = a[0], a[1]
-        conf = _read_text(self.path_for("/etc/wireguard/%s.conf" % name))
+        conf = self._wg_conf(name)
         if verb == "up":
-            if name in st["wg"]["up"]:
-                return 1, "wg-quick: `%s' already exists" % name, False
-            if not conf:
-                return 1, "wg-quick: `/etc/wireguard/%s.conf' does not exist" % name, False
-            st["wg"]["up"].append(name)
-            return 0, "[#] ip link add %s type wireguard" % name, True
+            rc, out = self._wg_up(st, name)
+            return rc, out, True
         if verb == "down":
             if name not in st["wg"]["up"]:
                 return 1, "wg-quick: `%s' is not a WireGuard interface" % name, False
             st["wg"]["up"].remove(name)
+            st["wg"].setdefault("routes", {}).pop(name, None)
             return 0, "[#] ip link delete dev %s" % name, True
         if verb == "strip":
+            if st["wg"].get("strip_fails"):
+                return 1, "wg-quick: Line unrecognized: `MTU=auto'", False
+            if not conf:
+                return 1, "wg-quick: `/etc/wireguard/%s.conf' does not exist" % name, False
             return 0, "\n".join(l for l in conf.splitlines() if not re.match(r"^(Address|DNS|MTU|Table|PreUp|PostUp|PreDown|PostDown)\s*=", l)), False
         return 1, "(mock) unsupported wg-quick call", False
+
+    def _wg_unit(self, st, verb, name):
+        """systemd's wg-quick@<name>: a oneshot that stays "active" even if the interface is deleted behind its back."""
+        w = st["wg"]
+        units = w.setdefault("units", {})
+        state = units.get(name, "inactive")
+        if verb == "is-active":
+            return (0 if state == "active" else 3), state
+        if verb == "is-enabled":
+            return (0, "enabled") if name in w.get("enabled", []) else (1, "disabled")
+        if verb in ("enable", "disable"):
+            en = set(w.get("enabled", []))
+            (en.add if verb == "enable" else en.discard)(name)
+            w["enabled"] = sorted(en)
+            return 0, ""
+        if verb == "reset-failed":
+            if state == "failed":
+                units[name] = "inactive"
+            return 0, ""
+        if verb in ("stop", "restart"):
+            if name in w["up"]:
+                w["up"].remove(name)
+                w.setdefault("routes", {}).pop(name, None)
+            units[name] = "inactive"
+            if verb == "stop":
+                return 0, ""
+        if verb in ("start", "restart"):
+            if units.get(name) == "active":
+                return 0, ""  # systemd: starting an active unit does nothing
+            rc, out = self._wg_up(st, name)
+            w.setdefault("journal", {})[name] = out
+            if rc != 0:
+                units[name] = "failed"
+                return 1, ("Job for wg-quick@%s.service failed because the control process exited with error code.\n"
+                           "See \"systemctl status wg-quick@%s.service\" and \"journalctl -xeu wg-quick@%s.service\" for details."
+                           % (name, name, name))
+            units[name] = "active"
+            return 0, ""
+        return 1, "(mock) unsupported systemctl call for wg-quick@%s" % name
+
+    def c_journalctl(self, st, a, data):
+        unit = a[a.index("-u") + 1] if "-u" in a else ""
+        if unit.startswith("wg-quick@"):
+            return 0, st["wg"].get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
+        if unit == "pvegw-dns":
+            return 0, st.get("dns", {}).get("journal", "-- No entries --"), False
+        if unit.startswith("pvegw-dhcp@"):
+            return 0, st.get("dhcp", {}).get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
+        return 0, "-- No entries --", False
+
+    def c_modprobe(self, st, a, data):
+        if "wireguard" in a and st["wg"].get("no_module"):
+            return 1, "modprobe: FATAL: Module wireguard not found in directory /lib/modules/6.8.12-4-pve", False
+        return 0, "", False
 
     def c_apt(self, st, a, data):
         if a[:2] == ["list", "--upgradable"]:
@@ -967,6 +1192,9 @@ server {
         return 1, "(mock) unsupported apt call", False
 
     def c_dpkg_query(self, st, a, data):
+        if a[-1] == "ifupdown2":
+            return (1, "dpkg-query: no packages found matching ifupdown2", False) if st.get("no_ifupdown2") else \
+                (0, "3.2.0-1+pmx11", False)
         if a[-1] == "nginx":
             return 0, "1.22.1-9+deb12u4" if st.get("nginx_update") is False else "1.22.1-9+deb12u3", False
         return 1, "dpkg-query: no packages found matching %s" % a[-1], False
@@ -995,9 +1223,18 @@ server {
         return 0, "", False
 
     def c_systemctl(self, st, a, data):
+        if a == ["daemon-reload"]:
+            return 0, "", False
+        if a[-1].startswith("pvegw-dhcp@"):
+            return self._dhcp_unit(st, a)
+        if a[-1] in ("pvegw-dns", "pvegw-dns.service"):
+            return self._dns_unit(st, a)
         if a[-1].startswith("dnsmasq@") and a[0] == "is-active" and not self._sdn(st)["dnsmasq"]:
             return 4, "inactive", False
-        if a[-1].startswith(("wg-quick@", "dnsmasq")):
+        if a[-1].startswith("wg-quick@"):
+            rc, out = self._wg_unit(st, a[0], a[-1].split("@", 1)[1])
+            return rc, out, a[0] not in ("is-active", "is-enabled")
+        if a[-1].startswith("dnsmasq"):
             return 0, "", False
         if a[-1] != "nginx":
             return 1, "(mock) only nginx is simulated", False
@@ -1324,7 +1561,211 @@ server {
     def c_dnsmasq(self, st, a, data):
         if not self._sdn(st)["dnsmasq"]:
             return 127, "(command not found: dnsmasq)", False
+        if "--test" in a:
+            try:
+                conf = open(a[a.index("-C") + 1]).read()
+            except (OSError, IndexError, ValueError):
+                return 1, "dnsmasq: cannot read config file", False
+            for n, line in enumerate(conf.splitlines(), 1):
+                if line and not line.startswith("#") and not re.match(r"^[a-z-]+(=.*)?$", line):
+                    return 1, "dnsmasq: bad option at line %d of %s" % (n, a[a.index("-C") + 1]), False
+            return 0, "dnsmasq: syntax check OK.", False
         return 0, "Dnsmasq version 2.90  Copyright (c) 2000-2024 Simon Kelley", False
+
+    # ------------------------------------------------------------------ native DHCP (pvegw-dhcp@<bridge>)
+    def _dhcp_conf(self, bridge):
+        unit = open(self.path_for("/etc/systemd/system/pvegw-dhcp@.service")).read() \
+            if os.path.exists(self.path_for("/etc/systemd/system/pvegw-dhcp@.service")) else ""
+        m = re.search(r"dnsmasq -k -C (\S+)", unit)
+        path = m.group(1).replace("%i", bridge) if m else ""
+        return path, (open(path).read() if path and os.path.exists(path) else "")
+
+    def _dhcp_leases(self, st, bridge, conf):
+        """Running guests on the bridge (and one phone) get leases; reservations win, known-only skips the rest."""
+        opt = lambda k: [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith(k + "=")]
+        hosts = {}
+        for hp in opt("dhcp-hostsfile"):
+            for line in open(hp).read().splitlines() if os.path.exists(hp) else []:
+                f = line.split(",")
+                hosts[f[0]] = (f[1], f[2] if len(f) > 2 else "")
+        lf = self.path_for(opt("dhcp-leasefile")[0])
+        old = {}
+        for line in open(lf).read().splitlines() if os.path.exists(lf) else []:
+            f = line.split()
+            old[f[1]] = f[2]
+        ranges = [r.split(",")[:2] for r in opt("dhcp-range")]
+        pool = [str(ipaddress.IPv4Address(i)) for a, b in ranges
+                for i in range(int(ipaddress.IPv4Address(a)), int(ipaddress.IPv4Address(b)) + 1)]
+        known_only = "dhcp-ignore=tag:!known" in conf
+        clients = [(_mac(g["vmid"]) if g["type"] == "qemu" else "bc:24:11:00:01:%02x" % (g["vmid"] % 256), g["name"]) for g in GUESTS if g.get("bridge", "vmbr1") == bridge and g["status"] == "running"]
+        clients.append(("3a:1f:5c:7e:22:91", "android-5c7e"))
+        out, used, now = [], set(h[0] for h in hosts.values()), int(time.time())
+        for mac, name in clients:
+            if mac in hosts:
+                ip, hn = hosts[mac][0], hosts[mac][1] or name
+            elif known_only:
+                continue
+            else:
+                ip = old.get(mac) if old.get(mac) in pool and old.get(mac) not in used else \
+                    next((x for x in pool if x not in used and x not in old.values()), None)
+                hn = name
+            if not ip:
+                continue
+            used.add(ip)
+            out.append("%d %s %s %s 01:%s" % (now + 43200, mac, ip, hn, mac))
+        out.append("%d 52:54:00:aa:bb:cc %s old-laptop *" % (now - 3600, pool[-1] if pool else "0.0.0.0"))
+        os.makedirs(os.path.dirname(lf), exist_ok=True)
+        with open(lf, "w") as f:
+            f.write("\n".join(out) + "\n")
+
+    def _dhcp_unit(self, st, a):
+        d = st.setdefault("dhcp", {})
+        units, verb, bridge = d.setdefault("units", {}), a[0], a[-1].split("@", 1)[1]
+        u = units.setdefault(bridge, {"active": False, "enabled": False})
+        if verb == "is-active":
+            return (0, "active", False) if u["active"] else (3, "failed" if u.get("failed") else "inactive", False)
+        if verb == "is-enabled":
+            return (0, "enabled", False) if u["enabled"] else (1, "disabled", False)
+        if verb in ("enable", "disable"):
+            u["enabled"] = verb == "enable"
+            if "--now" in a:
+                u["active"] = verb == "enable"
+            return 0, "", True
+        if verb == "stop":
+            u["active"] = False
+            return 0, "", True
+        if verb == "reload":
+            if not u["active"]:
+                return 1, "Job for %s failed: the unit is not active." % a[-1], False
+            self._dhcp_leases(st, bridge, self._dhcp_conf(bridge)[1])
+            return 0, "", True
+        if verb in ("start", "restart"):
+            path, conf = self._dhcp_conf(bridge)
+            if not conf:
+                u.update(active=False, failed=True)
+                d.setdefault("journal", {})[bridge] = "dnsmasq: cannot read %s: No such file or directory" % path
+                return 1, "Job for %s failed because the control process exited with error code." % a[-1], True
+            if d.get("port_busy"):
+                u.update(active=False, failed=True)
+                d.setdefault("journal", {})[bridge] = ("dnsmasq: failed to bind DHCP server socket: Address already in use\n"
+                                                       "pvegw-dhcp@%s.service: Failed with result 'exit-code'." % bridge)
+                return 1, "Job for %s failed because the control process exited with error code." % a[-1], True
+            u.update(active=True, failed=False)
+            d.setdefault("journal", {})[bridge] = "dnsmasq: started, version 2.90 DNS disabled\ndnsmasq-dhcp: DHCP, IP range %s" % (
+                ", ".join(l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("dhcp-range=")))
+            self._dhcp_leases(st, bridge, conf)
+            return 0, "", True
+        return 1, "(mock) unsupported systemctl call", False
+
+    def c_ifquery(self, st, a, data):
+        """ifupdown2 merges the main file's stanza with ours from interfaces.d."""
+        dev = a[-1]
+        main = {"vmbr0": ["address %s/24" % HOST_IP, "gateway 192.168.1.1", "bridge-ports enp3s0", "bridge-stp off", "bridge-fd 0"],
+                "vmbr1": ["address %s/24" % BRIDGE_IP, "bridge-ports none", "bridge-stp off", "bridge-fd 0"]}.get(dev)
+        if main is None:
+            return 1, "error: %s: no iface found" % dev, False
+        ours = []
+        p = self.path_for("/etc/network/interfaces.d/pve-gateway")
+        if os.path.exists(p) and not st.get("no_ifupdown2"):
+            cur = None
+            for line in open(p).read().splitlines():
+                if line.startswith("iface "):
+                    cur = line.split()[1]
+                elif cur == dev and line.strip().startswith("address"):
+                    ours.append(line.strip().split("#")[0].strip())
+        return 0, "auto %s\niface %s inet static\n%s\n" % (dev, dev, "\n".join("\t" + l for l in ours + main)), False
+
+    def garp(self, bridge, ip):
+        with self.lock:
+            st = self._load()
+            st.setdefault("garp", []).append("%s %s" % (bridge, ip))
+            st["garp"] = st["garp"][-20:]
+            self._save(st)
+
+    def arp_probe(self, bridge, ip):
+        with self.lock:
+            st = self._load()
+        time.sleep(0.2)
+        return st.get("arp_conflict", {}).get(ip)
+
+    def _dns_unit(self, st, a):
+        d, verb = st.setdefault("dns", {"active": False, "enabled": False}), a[0]
+        if verb == "is-active":
+            return (0, "active", False) if d.get("active") else (3, "failed" if d.get("failed") else "inactive", False)
+        if verb in ("enable", "disable"):
+            d["enabled"] = verb == "enable"
+            if "--now" in a:
+                d["active"] = verb == "enable"
+            return 0, "", True
+        if verb == "stop":
+            d["active"] = False
+            return 0, "", True
+        if verb == "reload":
+            return (0, "", False) if d.get("active") else (1, "Job for pvegw-dns.service failed: the unit is not active.", False)
+        if verb in ("start", "restart"):
+            unit = self.path_for("/etc/systemd/system/pvegw-dns.service")
+            m = re.search(r"dnsmasq -k -C (\S+)", open(unit).read() if os.path.exists(unit) else "")
+            conf = open(m.group(1)).read() if m and os.path.exists(m.group(1)) else ""
+            if not conf or st.get("dns_busy"):
+                d.update(active=False, failed=True, journal="dnsmasq: failed to create listening socket for port 53: Address already in use"
+                         if conf else "dnsmasq: cannot read the config file")
+                return 1, "Job for pvegw-dns.service failed because the control process exited with error code.", True
+            listen = [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("listen-address=")]
+            d.update(active=True, failed=False, listen=listen[0].split(",") if listen else [],
+                     journal="dnsmasq: started, version 2.90 cachesize %s\ndnsmasq: using nameserver %s" % (
+                         next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("cache-size=")), "150"),
+                         ", ".join(l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("server="))))
+            return 0, "", True
+        return 1, "(mock) unsupported systemctl call", False
+
+    def dns_query(self, server, name, qtype=1):
+        """Our pvegw-dns: local names from its hosts file, everything else 'from upstream'."""
+        with self.lock:
+            st = self._load()
+        d = st.get("dns", {})
+        if not d.get("active") or server not in d.get("listen", []):
+            raise OSError("timed out")
+        unit = open(self.path_for("/etc/systemd/system/pvegw-dns.service")).read()
+        conf = open(re.search(r"dnsmasq -k -C (\S+)", unit).group(1)).read()
+        hosts = next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("addn-hosts=")), "")
+        domain = next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("domain=")), "")
+        names = {}
+        for line in open(hosts).read().splitlines() if hosts and os.path.exists(hosts) else []:
+            f = line.split()
+            if len(f) >= 2:
+                for n in (f[1], f[1] + "." + domain if domain and "." not in f[1] else None):
+                    if n:
+                        names.setdefault(n, []).append(f[0])
+        if name in names:
+            return 0, [ip for ip in names[name] if (":" in ip) == (qtype == 28)]
+        if domain and (name == domain or name.endswith("." + domain)):
+            return 3, []
+        if "." not in name:
+            return 3, []
+        return 0, (["93.184.215.14"] if qtype == 1 else ["2606:2800:21f:cb07:6820:80da:af6b:8b2c"])
+
+    def c_dhcp_release(self, st, a, data):
+        if len(a) < 3:
+            return 1, "Usage: dhcp_release <interface> <addr> <MAC> [<client_id>]", False
+        _, conf = self._dhcp_conf(a[0])
+        lf = [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("dhcp-leasefile=")]
+        if lf and os.path.exists(self.path_for(lf[0])):
+            p = self.path_for(lf[0])
+            keep = [l for l in open(p).read().splitlines() if not (l.split()[1:3] == [a[2], a[1]])]
+            with open(p, "w") as f:
+                f.write("\n".join(keep) + "\n")
+        return 0, "", False
+
+    def dhcp_probe(self, bridge):
+        with self.lock:
+            st = self._load()
+        d, offers = st.get("dhcp", {}), []
+        if d.get("units", {}).get(bridge, {}).get("active"):
+            offers.append({"server": BRIDGE_IP if bridge == "vmbr1" else "10.20.30.1", "offer": "10.10.10.150"})
+        if d.get("rogue") and bridge == "vmbr1":
+            offers.append({"server": "10.10.10.254", "offer": "10.10.10.199"})
+        time.sleep(0.3)
+        return offers
 
     def c_ip6tables(self, st, a, data):
         return self.c_iptables(st, ["-t", "filter6"] + (a[2:] if a[:2] == ["-t", "filter"] else a), data)

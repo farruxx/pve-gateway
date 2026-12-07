@@ -22,6 +22,7 @@ Usage:
 import argparse
 import base64
 import calendar
+import csv
 import getpass
 import hashlib
 import hmac
@@ -29,24 +30,29 @@ import io
 import ipaddress
 import json
 import os
+import random
 import re
 import secrets
+import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.15.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.22.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -73,6 +79,15 @@ DEFAULTS = {
     # Add ACCEPT rules in FORWARD for forwarded traffic (needed if FORWARD policy is DROP).
     "forward_accept": True,
     "rules": [],
+    # Outbound NAT: guests' networks reach the internet with the host's address (masquerade / SNAT)
+    "nat": [],
+    # Extra IPv4 addresses on bridges (also written to /etc/network/interfaces.d/pve-gateway)
+    "bridge_ips": [],
+    # DNS server for guests (pvegw-dns: dnsmasq on the chosen bridges' addresses)
+    "dns": {"enabled": False, "bridges": [], "upstream": [], "cache_size": 1000, "domain": "", "forwards": [], "hosts": [],
+            "dhcp_names": True, "redirect": [], "log_queries": False, "allow_wan": False},
+    # Native DHCP: one dnsmasq per bridge (pvegw-dhcp@<bridge>), with reservations
+    "dhcp": {"networks": []},
     # Domains: nginx reverse proxy (+ optional Let's Encrypt via certbot).
     "domains": [],
     "wildcards": [],  # wildcard certificates via DNS-01 (credentials in <config dir>/dns/<id>.ini)
@@ -99,7 +114,7 @@ DEFAULTS = {
     # Host firewall (inbound): backend "custom" = pve-gateway's own iptables/ip6tables chain, "pve" = Proxmox firewall
     "firewall": {"backend": "custom", "enabled": False, "policy": "accept", "allow_ping": True, "rules": []},
     # WireGuard tunnels; private keys live in <config dir>/wireguard/*.key (0600), never in config.json
-    "wireguard": {"tunnels": []},
+    "wireguard": {"tunnels": [], "auto_recover": False},
     "fail2ban": {"managed": False, "bantime": "1h", "findtime": "10m", "maxretry": 5, "ignoreip": [],
                  "jails": {"sshd": True, "proxmox": True, "pve-gateway": True, "nginx-botsearch": True, "recidive": True}},
 }
@@ -173,6 +188,33 @@ def normalize_config(raw):
         except (ApiError, ValueError) as e:
             log("skipping invalid rule %r: %s" % (r.get("name") or r.get("id"), e), "warn")
     cfg["rules"] = rules
+    nat = []
+    for n in cfg.get("nat", []):
+        try:
+            nat.append(validate_nat(n, nat, cfg, n.get("id") if isinstance(n, dict) else None, checks=False))
+        except (ApiError, ValueError) as e:
+            log("skipping invalid NAT rule %r: %s" % (n.get("name") or n.get("source") if isinstance(n, dict) else n, e), "warn")
+    cfg["nat"] = nat
+    bips = []
+    for b in cfg.get("bridge_ips", []) if isinstance(cfg.get("bridge_ips"), list) else []:
+        try:
+            bips.append(validate_bridge_ip(b, bips, cfg, b.get("id") if isinstance(b, dict) else None, checks=False))
+        except (ApiError, ValueError) as e:
+            log("skipping invalid bridge address %r: %s" % (b.get("cidr") if isinstance(b, dict) else b, e), "warn")
+    cfg["bridge_ips"] = bips
+    try:
+        cfg["dns"] = validate_dns(dict(DEFAULTS["dns"], **(cfg.get("dns") if isinstance(cfg.get("dns"), dict) else {})), cfg, checks=False)
+    except ApiError as e:
+        log("DNS server settings invalid (%s) - DNS server off" % e, "error")
+        cfg["dns"] = json.loads(json.dumps(DEFAULTS["dns"]))
+    dhcp = {"networks": []}
+    for n in (cfg.get("dhcp") or {}).get("networks", []) if isinstance(cfg.get("dhcp"), dict) else []:
+        try:
+            dhcp["networks"].append(validate_dhcp_net(n, dhcp["networks"], cfg, n.get("id") if isinstance(n, dict) else None,
+                                                      checks=False))
+        except (ApiError, ValueError) as e:
+            log("skipping invalid DHCP network %r: %s" % (n.get("bridge") if isinstance(n, dict) else n, e), "warn")
+    cfg["dhcp"] = dhcp
     wildcards = []
     for w in cfg.get("wildcards", []):
         try:
@@ -194,13 +236,13 @@ def normalize_config(raw):
     except ApiError as e:
         log("firewall settings invalid (%s) - firewall disabled" % e, "error")
         cfg["firewall"] = json.loads(json.dumps(DEFAULTS["firewall"]))
-    wg = {"tunnels": []}
+    wg = {"tunnels": [], "auto_recover": bool((cfg.get("wireguard") or {}).get("auto_recover", False))}
     for t in (cfg.get("wireguard") or {}).get("tunnels", []):
-        try:
-            nt = validate_wg_tunnel(t, wg["tunnels"], cfg, t.get("id"))
+        try:  # checks=False: the tunnel's own running interface / port must not get it dropped (v1.15 and older did)
+            nt = validate_wg_tunnel(t, wg["tunnels"], cfg, t.get("id"), checks=False)
             nt["public_key"] = t.get("public_key", "")
             for p in t.get("peers", []):
-                np_ = validate_wg_peer(p, nt, p.get("id"))
+                np_ = validate_wg_peer(p, nt, p.get("id"), checks=False)
                 np_["public_key"] = p.get("public_key", "")
                 nt["peers"].append(np_)
             wg["tunnels"].append(nt)
@@ -226,12 +268,8 @@ def normalize_config(raw):
 
 
 def save_config(cfg):
-    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
-    tmp = conf_file() + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, conf_file())
+    """Atomic, 0600. Parts waiting for confirmation (PENDING) are saved with their previous, confirmed value."""
+    atomic_write(conf_file(), json.dumps(persisted(cfg), indent=2), 0o600, 0o700)
 
 
 LOGS = deque(maxlen=500)  # recent log lines, shown in the Debug tab
@@ -464,13 +502,75 @@ def validate_rule(data, others, cfg, rid=None):
     return r
 
 
+NAT_MODES = ("masquerade", "snat")
+
+
+def validate_nat(data, others, cfg, nid=None, checks=True):
+    """An outbound NAT rule: guests in `source` reach the network behind `out_iface` with the host's address.
+    checks=False (loading the config) only normalises: an interface that is missing right now must not drop it."""
+    if not isinstance(data, dict):
+        raise ApiError("NAT rule must be an object")
+    n = {"id": nid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", n["id"]):
+        raise ApiError("invalid id")
+    n["name"] = str(data.get("name", "")).strip()
+    if not NAME_RE.match(n["name"]):
+        raise ApiError("name: max 40 chars, letters/digits/space/_.:/@+- only")
+    n["enabled"] = bool(data.get("enabled", True))
+    n["comment"] = " ".join(str(data.get("comment", "") or "").split())[:120]
+    try:
+        src = ipaddress.IPv4Network(str(data.get("source", "")).strip(), strict=False)
+    except ValueError:
+        raise ApiError("source must be an IPv4 network, e.g. 10.10.10.0/24")
+    if src.prefixlen == 0:
+        raise ApiError("source 0.0.0.0/0 would also rewrite the host's own traffic - give the guests' network, "
+                       "e.g. 10.10.10.0/24")
+    n["source"] = str(src)
+    n["out_iface"] = str(data.get("out_iface", "") or "").strip()
+    if not IFACE_RE.match(n["out_iface"]):
+        raise ApiError("choose the outgoing interface (the one towards the internet, e.g. vmbr0)")
+    n["mode"] = str(data.get("mode", "masquerade") or "masquerade").strip().lower()
+    if n["mode"] not in NAT_MODES:
+        raise ApiError("mode must be masquerade or snat")
+    n["snat_ip"] = ""
+    if n["mode"] == "snat":
+        try:
+            n["snat_ip"] = str(ipaddress.IPv4Address(str(data.get("snat_ip", "")).strip()))
+        except ValueError:
+            raise ApiError("SNAT needs the address to use, e.g. 203.0.113.10")
+    if not checks:
+        return n
+    if n["out_iface"] not in list_ifaces():
+        raise ApiError("interface %s does not exist on this host" % n["out_iface"])
+    own = [x for x in host_networks() if x["iface"] == n["out_iface"]]
+    if n["mode"] == "snat" and n["snat_ip"] not in [x["ip"] for x in own]:
+        raise ApiError("%s is not an address of %s - SNAT needs one of: %s" % (
+            n["snat_ip"], n["out_iface"], ", ".join(x["ip"] for x in own) or "(it has no IPv4 address)"))
+    for x in host_networks():
+        if ipaddress.IPv4Address(x["ip"]) in src and x["iface"] == n["out_iface"]:
+            raise ApiError("source %s contains %s, the host's own address on %s - it would rewrite the host's own "
+                           "traffic; give the guests' network" % (n["source"], x["ip"], x["iface"]))
+    if n["enabled"]:
+        for o in others:
+            if o["enabled"] and o["out_iface"] == n["out_iface"] and \
+                    ipaddress.IPv4Network(o["source"]).overlaps(src):
+                raise ApiError("source %s overlaps NAT rule '%s' (%s) on %s" % (
+                    n["source"], o["name"] or o["id"], o["source"], o["out_iface"]))
+        for t in cfg.get("wireguard", {}).get("tunnels", []):
+            if t["enabled"] and t["nat"] and ipaddress.ip_interface(t["address"]).network.overlaps(src):
+                raise ApiError("source %s overlaps WireGuard tunnel %s, which already masquerades its clients"
+                               % (n["source"], t["name"]))
+    return n
+
+
 # --------------------------------------------------------------------------- iptables
 
-def run(cmd, data=None, check_only=False, timeout=30):
-    """Run a command. check_only=True: a non-zero exit is an expected answer, not an error."""
+def run(cmd, data=None, check_only=False, timeout=30, secret=False):
+    """Run a command. check_only=True: a non-zero exit is an expected answer, not an error.
+    secret=True: stdin and output carry keys - they never reach the log (only the exit code does)."""
     line = " ".join(cmd)
     if DRY_RUN and not check_only:  # read-only queries (check_only) still run for real
-        log("[dry-run] $ %s%s" % (line, "\n" + data.rstrip() if data else ""))
+        log("[dry-run] $ %s%s" % (line, "\n" + data.rstrip() if data and not secret else ""))
         return 0, ""
     t = time.time()
     if MOCK:
@@ -484,11 +584,19 @@ def run(cmd, data=None, check_only=False, timeout=30):
         except (OSError, subprocess.TimeoutExpired) as e:
             rc, out = 1, str(e)
     if rc != 0 and not check_only:
-        log("$ %s -> exit %d: %s" % (line, rc, out), "warn")
+        log("$ %s -> exit %d: %s" % (line, rc, scrub(out) if secret else out), "warn")
     else:
         log("$ %s -> exit %d (%dms)%s" % (line, rc, (time.time() - t) * 1000,
-                                         ("\n" + data.rstrip()) if data else ""), "debug")
+                                         ("\n" + data.rstrip()) if data and not secret else ""), "debug")
     return rc, out
+
+
+KEYISH_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=(?![A-Za-z0-9+/=])")
+
+
+def scrub(text):
+    """Hide anything shaped like a WireGuard key (private, preshared or public) in text bound for a log."""
+    return KEYISH_RE.sub("(key hidden)", text or "")
 
 
 def sh(cmd, timeout=10):
@@ -539,6 +647,19 @@ def build_ruleset(cfg):
                        % (CH_FWD, t["name"]))
             if t["nat"]:  # guests see the host's bridge address, so they don't need a route back to the VPN
                 nat.append('-A %s -s %s ! -d %s -m comment --comment "gw:wg" -j MASQUERADE' % (CH_POST, net, net))
+    nat += dns_redirect_rules(cfg)
+    for n in cfg.get("nat", []):
+        if not n["enabled"]:
+            continue
+        # outbound NAT: not for traffic inside the network, and not for replies of forwarded ports (ctstate DNAT)
+        cm = '-m comment --comment "gw:nat:%s"' % n["id"]
+        target = "MASQUERADE" if n["mode"] == "masquerade" else "SNAT --to-source %s" % n["snat_ip"]
+        nat.append("-A %s -s %s -o %s ! -d %s -m conntrack ! --ctstate DNAT %s -j %s"
+                   % (CH_POST, n["source"], n["out_iface"], n["source"], cm, target))
+        if cfg.get("forward_accept", True):
+            flt.append("-A %s -s %s -o %s %s -j ACCEPT" % (CH_FWD, n["source"], n["out_iface"], cm))
+            flt.append("-A %s -d %s -i %s -m conntrack --ctstate RELATED,ESTABLISHED %s -j ACCEPT"
+                       % (CH_FWD, n["source"], n["out_iface"], cm))
     for r in cfg["rules"]:
         if not r["enabled"]:
             continue
@@ -666,6 +787,9 @@ def watchdog():
             if not DRY_RUN and not hooks_active():
                 log("hooks missing (iptables flushed?), re-applying rules", "warn")
                 apply_rules()
+            wg_recover_tick()
+            if tick % 10 == 5 and not DRY_RUN:
+                bridge_ips_repair()
             fw = STATE["cfg"]["firewall"]
             if not DRY_RUN and fw["enabled"] and fw["backend"] == "custom" and \
                     run(["iptables", "-C", "INPUT", "-j", CH_IN], check_only=True)[0] != 0:
@@ -684,6 +808,73 @@ def watchdog():
                 apply_nginx()
         except Exception as e:
             log("watchdog: %s" % e, "error")
+
+
+def nat_counters():
+    """{nat rule id: [packets, bytes]} of the outbound NAT rules (new connections, POSTROUTING sees only those)."""
+    res = {}
+    rc, out = run(["iptables-save", "-c", "-t", "nat"], check_only=True)
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.match(r"^\[(\d+):(\d+)\] -A %s .*gw:nat:([0-9a-f]+)" % CH_POST, line)
+        if m:
+            res[m.group(3)] = [int(m.group(1)), int(m.group(2))]
+    return res
+
+
+def nat_foreign(cfg):
+    """Source NAT rules in POSTROUTING that pve-gateway doesn't own (Proxmox SDN's SNAT, hand-written MASQUERADE)
+    which match the same traffic as one of ours. They are never changed - only shown. Ours run first (hook #1)."""
+    rc, out = run(["iptables-save", "-t", "nat"], check_only=True)
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        if not line.startswith("-A POSTROUTING ") or not re.search(r"-j (MASQUERADE|SNAT)\b", line):
+            continue
+        m_s, m_o = re.search(r"(!\s+)?-s (\S+)", line), re.search(r"(!\s+)?-o (\S+)", line)
+        if (m_s and m_s.group(1)) or (m_o and m_o.group(1)):
+            continue  # negated matches: too loose to compare
+        try:
+            fsrc = ipaddress.IPv4Network(m_s.group(2), strict=False) if m_s else None
+        except ValueError:
+            continue
+        for n in cfg.get("nat", []):
+            if n["enabled"] and (not m_o or m_o.group(2) == n["out_iface"]) and \
+                    (fsrc is None or fsrc.overlaps(ipaddress.IPv4Network(n["source"]))):
+                res.append({"nat": n["id"], "name": n["name"] or n["source"], "rule": line})
+    return res
+
+
+def nat_checks(add, cfg):
+    """Each enabled outbound NAT rule: interface and SNAT address still there, rule loaded, other tools' overlaps."""
+    rules = [n for n in cfg.get("nat", []) if n["enabled"]]
+    if not rules:
+        return
+    ifaces, nets = list_ifaces(), host_networks()
+    rc, out = run(["iptables-save", "-t", "nat"], check_only=True)
+    foreign = nat_foreign(cfg)
+    for n in rules:
+        name = "outbound NAT %s" % (n["name"] or n["source"])
+        if n["out_iface"] not in ifaces:
+            add(name, "fail", "interface %s does not exist - edit the rule on the Network tab" % n["out_iface"])
+        elif n["mode"] == "snat" and n["snat_ip"] not in [x["ip"] for x in nets if x["iface"] == n["out_iface"]]:
+            add(name, "fail", "%s is no longer an address of %s - SNAT sends packets the network can't answer; edit "
+                "the rule or switch it to masquerade" % (n["snat_ip"], n["out_iface"]))
+        elif rc == 0 and "gw:nat:%s" % n["id"] not in out:
+            add(name, "fail", "the rule is not loaded - click Re-apply")
+        else:
+            add(name, "ok", "%s -> %s (masquerade)" % (n["source"], n["out_iface"]) if n["mode"] == "masquerade" else
+                "%s -> %s (SNAT to %s)" % (n["source"], n["out_iface"], n["snat_ip"]))
+        for c in foreign:
+            if c["nat"] == n["id"]:
+                add(name + ": other NAT rule", "warn", "%s - matches the same traffic; the pve-gateway rule runs first, "
+                    "remove the other one if it is not needed" % c["rule"])
+
+
+def nat_needs_confirm(old, new):
+    """Outbound NAT on the WAN interface is kept only when confirmed in time (keep-or-revert)."""
+    wan = {x["iface"] for x in host_networks() if x["wan"]}
+    ob, nb = {n["id"]: n for n in old.get("nat", [])}, {n["id"]: n for n in new.get("nat", [])}
+    touched = [n for i, n in list(ob.items()) + list(nb.items()) if ob.get(i) != nb.get(i)]
+    return any(n["out_iface"] in wan for n in touched)
 
 
 # --------------------------------------------------------------------------- guests / interfaces
@@ -1410,10 +1601,7 @@ def _write_file(path, text):
         if os.path.exists(path):
             os.remove(path)
         return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w") as f:
-        f.write(text)
-    os.replace(path + ".tmp", path)
+    atomic_write(path, text, 0o644)
 
 
 def apply_nginx(cfg=None):
@@ -2289,11 +2477,13 @@ def checks():
                 "apt update fails with 401 - switch to no-subscription: curl -fsSL %s/master/install.sh | sh -s -- fix-repos"
                 % (", ".join(repos), REPO_RAW))
     for t in cfg["wireguard"]["tunnels"]:
-        if t["enabled"]:
-            stt = wg_status(t)
-            online = sum(1 for x in stt["peers"].values() if x["online"])
-            add("WireGuard %s" % t["name"], _st(stt["up"]), "up, %d/%d peers online, UDP %d" % (online, len(t["peers"]), t["port"])
-                if stt["up"] else "down - try: wg-quick up %s; journalctl -u wg-quick@%s" % (t["name"], t["name"]))
+        if t["enabled"] or t["name"] in WG_STATE:
+            for h in wg_health(t):
+                add("WireGuard %s: %s" % (t["name"], h["name"]), h["status"], h["detail"])
+    nat_checks(add, cfg)
+    bridge_ips_checks(add, cfg)
+    dhcp_checks(add, cfg)
+    dns_checks(add, cfg)
     sdn_checks(add)
     bks = list_backups()
     if bks:
@@ -2307,7 +2497,7 @@ def checks():
     if fw["enabled"]:
         add("firewall", "ok", "%s backend, policy %s, %d rule(s)%s" % (
             "pve-gateway" if fw["backend"] == "custom" else "Proxmox", fw["policy"], len(fw["rules"]),
-            " - waiting for confirmation" if FW_PENDING.get("deadline") else ""))
+            " - waiting for confirmation" if "firewall" in PENDING else ""))
         if fw["backend"] == "custom" and sh(["pve-firewall", "status"])[1].find("enabled") >= 0:
             add("two firewalls", "info", "the Proxmox firewall is also enabled; pve-gateway's rules run first (INPUT #1)")
     if f2b_installed():
@@ -2447,6 +2637,20 @@ def sections():
         {"title": "Config " + conf_file(), "text": json.dumps(safe_cfg, indent=2)},
         {"title": "wg show (keys hidden)", "text": re.sub(r"(private key|preshared key): \S+", r"\1: (hidden)",
                                                            sh(["wg", "show"])[1]) if cfg["wireguard"]["tunnels"] else "(no tunnels)"},
+    ] + ([{"title": "DNS server: %s" % dns_conf_path(), "text": _read(dns_conf_path()) or "(not written)"},
+          {"title": "DNS server: names (%s)" % dns_hosts_path(), "text": _read(dns_hosts_path()) or "(none)"},
+          {"title": "DNS server: journalctl -u %s" % DNS_UNIT, "text": dns_journal(40) or "(empty)"},
+          {"title": "Port 53 (DNS servers on this host)", "text": sh(["ss", "-Hlntup", "sport", "=", ":53"])[1]}]
+         if cfg["dns"]["enabled"] else []) + ([{"title": "Bridge addresses: %s" % BRIDGE_IPS_FILE, "text": _read(host_path(BRIDGE_IPS_FILE)) or "(not written)"}]
+         + [{"title": "ifquery %s" % br, "text": sh(["ifquery", br])[1]} for br in sorted({b["bridge"] for b in cfg["bridge_ips"]})]
+         if cfg["bridge_ips"] else []) + [x for n in cfg["dhcp"]["networks"] for x in (
+        {"title": "DHCP %s: %s" % (n["bridge"], dhcp_conf_path(n["bridge"])), "text": _read(dhcp_conf_path(n["bridge"])) or "(not written)"},
+        {"title": "DHCP %s: reservations and leases" % n["bridge"], "text": "# %s\n%s\n# %s\n%s" % (
+            dhcp_hosts_path(n["bridge"]), _read(dhcp_hosts_path(n["bridge"])) or "(none)", dhcp_lease_path(n["bridge"]),
+            _read(host_path(dhcp_lease_path(n["bridge"]))) or "(none)")},
+        {"title": "DHCP %s: journalctl -u %s" % (n["bridge"], dhcp_unit(n["bridge"])), "text": dhcp_journal(n["bridge"], 40) or "(empty)"},
+    )] + ([{"title": "UDP port 67 (DHCP servers on this host)", "text": sh(["ss", "-Hlunp", "sport", "=", ":67"])[1]}]
+          if cfg["dhcp"]["networks"] else []) + [
         {"title": "Proxmox SDN (zones, VNets, subnets, IPAM, DNS plugins without keys)",
          "text": json.dumps(sdn_state(fresh=True), indent=1)},
         {"title": "/etc/network/interfaces.d/sdn", "text": _read(MOCK.path_for("/etc/network/interfaces.d/sdn") if MOCK else
@@ -3072,7 +3276,6 @@ def f2b_install():
 CH_IN = "PVEGW_IN"
 FW_ACTIONS = ("ACCEPT", "DROP", "REJECT")
 FW_PROTOS = ("tcp", "udp", "icmp", "any")
-FW_PENDING = {}   # {"old": firewall cfg, "deadline": ts, "timer": Timer} while a change waits for confirmation
 FW_TEMPLATES = {
     "web": ("Web server (HTTP/HTTPS)", [("ACCEPT", "tcp", "80,443", "")]),
     "mail": ("Mail server", [("ACCEPT", "tcp", "25,465,587,110,995,143,993", "")]),
@@ -3177,8 +3380,12 @@ def fw_safety(cfg):
     if f.get("allow_ping"):
         rules.append(("ACCEPT", "icmp", [], "", "ping"))
     rules = [r + ("",) for r in rules]
-    if f.get("enabled"):  # guests on SDN VNets ask the host's dnsmasq for an address
+    if f.get("enabled"):  # guests on SDN VNets / native DHCP bridges ask the host's dnsmasq for an address
         rules += [("ACCEPT", "udp", ["67"], "", "safety: DHCP on %s" % v, v) for v in sdn_dhcp_vnets()]
+        rules += [("ACCEPT", "udp", ["67"], "", "safety: DHCP on %s" % n["bridge"], n["bridge"])
+                  for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
+        if cfg.get("dns", {}).get("enabled"):  # the guests' DNS server on this host
+            rules += [("ACCEPT", p, ["53"], "", "safety: DNS on %s" % b, b) for b in cfg["dns"]["bridges"] for p in ("udp", "tcp")]
     return rules
 
 
@@ -3300,48 +3507,17 @@ def apply_fw(cfg, old=None):
     return err
 
 
-def fw_change(new_cfg, user):
-    """Apply now; keep it only if confirmed within 60 s (otherwise the previous firewall comes back)."""
-    old_fw = (FW_PENDING.get("old") if FW_PENDING else None) or STATE["cfg"]["firewall"]
-    if FW_PENDING.get("timer"):
-        FW_PENDING["timer"].cancel()
-    err = apply_fw(new_cfg, STATE["cfg"]["firewall"])
-    if err:
-        apply_fw(STATE["cfg"], new_cfg["firewall"])
-        raise ApiError(err, 500)
-    STATE["cfg"] = new_cfg
-    risky = new_cfg["firewall"]["enabled"]
-
-    def revert():
-        log("firewall change was not confirmed within 60 s - restoring the previous firewall", "warn")
-        cur = STATE["cfg"]["firewall"]
-        STATE["cfg"] = dict(STATE["cfg"], firewall=old_fw)
-        apply_fw(STATE["cfg"], cur)
-        FW_PENDING.clear()
-
-    if risky:
-        t = threading.Timer(60, revert)
-        t.daemon = True
-        t.start()
-        FW_PENDING.update(old=old_fw, deadline=time.time() + 60, timer=t)
-    else:
-        FW_PENDING.clear()
-        save_config(new_cfg)
-    log("%s changed the firewall%s" % (user, " (waiting for confirmation)" if risky else ""))
-
-
-def fw_confirm():
-    if FW_PENDING.get("timer"):
-        FW_PENDING["timer"].cancel()
-    FW_PENDING.clear()
-    save_config(STATE["cfg"])
+def fw_change(new_cfg, user, dry_run=False):
+    """Apply now; an enabled firewall is kept only if confirmed within 60 s (otherwise the previous one comes back)."""
+    return txn(new_cfg, user, "firewall change", confirm=("firewall",) if new_cfg["firewall"]["enabled"] else (),
+               safety="pre-change", dry_run=dry_run)
 
 
 def fw_state(cfg):
     f = cfg["firewall"]
     res = {"settings": f, "safety": [{"action": a, "proto": p, "ports": po, "source": s, "why": w, "iface": i}
                                         for a, p, po, s, w, i in fw_safety(cfg)],
-           "pending": max(0, int(FW_PENDING["deadline"] - time.time())) if FW_PENDING.get("deadline") else 0,
+           "pending": max(0, int(PENDING["firewall"]["deadline"] - time.time())) if "firewall" in PENDING else 0,
            "templates": {k: v[0] for k, v in FW_TEMPLATES.items()}, "other_rules": [], "pve_enabled": None}
     rc, st = sh(["pve-firewall", "status"])
     res["pve_enabled"] = rc == 0 and "enabled" in st
@@ -3407,10 +3583,87 @@ def wg_genkey():
 
 
 def wg_pubkey(priv):
-    rc, pub = run(["wg", "pubkey"], data=priv + "\n", check_only=True)
+    rc, pub = run(["wg", "pubkey"], data=priv + "\n", check_only=True, secret=True)  # stdin is the private key
     if rc != 0 or not WG_KEY_RE.match(pub.strip()):
         raise ApiError("cannot derive the WireGuard public key", 500)
     return pub.strip()
+
+
+WG_LOCK = threading.RLock()  # one WireGuard operation at a time (API, restore, startup, auto-recovery)
+WG_STATE = {}    # tunnel name -> last apply {"t", "ok", "action", "error", "rollback", "by", "reason"}
+WG_RECOVER = {}  # tunnel name -> {"tries": [timestamps], "next": time, "gave_up": bool}
+WG_RECOVER_DELAYS = (60, 300, 900, 3600)
+WG_RECOVER_MAX = 6  # attempts per 24 h, then it stops and alerts
+WG_MARK = "# pve-gateway managed tunnel "
+
+
+def wg_conf_path(t):
+    p = "/etc/wireguard/%s.conf" % (t if isinstance(t, str) else t["name"])
+    return MOCK.path_for(p) if MOCK else p
+
+
+def wg_conf_owner(name):
+    """Who owns /etc/wireguard/<name>.conf: a tunnel id (our marker), "legacy" (written by an older pve-gateway),
+    "foreign" (hand-made or another tool) or None (no file)."""
+    text = _read(wg_conf_path(name))
+    if text is None:
+        return None
+    m = re.search(r"^%s([0-9a-f]+)" % re.escape(WG_MARK), text, re.M)
+    if m:
+        return m.group(1)
+    return "legacy" if "# Generated by pve-gateway" in text else "foreign"
+
+
+def wg_owned_by(name, tid):
+    return wg_conf_owner(name) in (None, "legacy", tid)
+
+
+def wg_link_exists(name):
+    return sh(["ip", "-o", "link", "show", "dev", name])[0] == 0
+
+
+def wg_listen_port(name):
+    rc, out = sh(["wg", "show", name, "listen-port"])
+    return int(out.strip()) if rc == 0 and out.strip().isdigit() else None
+
+
+def wg_udp_port_user(port, name):
+    """Who else listens on UDP <port>: a program name, "another socket", or None (free, or this tunnel itself)."""
+    rc, out = sh(["ss", "-Hlunp"])
+    for line in out.splitlines() if rc == 0 else []:
+        if re.search(r":%d\s" % port, line + " "):
+            if wg_listen_port(name) == port:
+                return None
+            m = re.search(r'\(\("([^"]+)"', line)
+            return m.group(1) if m else "another socket (a WireGuard interface or a kernel service)"
+    return None
+
+
+def wg_free_name(cfg):
+    taken = {t["name"] for t in cfg["wireguard"]["tunnels"]}
+    return next(n for n in ("wg%d" % i for i in range(100))
+                if n not in taken and wg_conf_owner(n) in (None, "legacy") and not wg_link_exists(n))
+
+
+def ipv6_disabled():
+    return (_read("/proc/sys/net/ipv6/conf/all/disable_ipv6") or "0").strip() == "1"
+
+
+def wg_module_ok():
+    if not MOCK and os.path.isdir("/sys/module/wireguard"):
+        return True
+    return sh(["modprobe", "-n", "-q", "wireguard"])[0] == 0
+
+
+def fmt_age(sec):
+    """Short duration for status texts: 45 s, 12 min, 3 h, 2 d."""
+    sec = int(sec)
+    return "%d s" % sec if sec < 90 else "%d min" % (sec // 60) if sec < 5400 else "%d h" % (sec // 3600) if sec < 172800 \
+        else "%d d" % (sec // 86400)
+
+
+def wg_managed_names(cfg, extra=()):
+    return {t["name"] for t in cfg["wireguard"]["tunnels"]} | set(extra)
 
 
 def wg_defaults(cfg):
@@ -3421,12 +3674,16 @@ def wg_defaults(cfg):
     ports = {t["port"] for t in cfg["wireguard"]["tunnels"]}
     nets = host_networks()
     pub = [n["ip"] for n in nets if n["public"]] or [n["ip"] for n in nets if n["wan"]]
-    return {"name": "wg%d" % len(cfg["wireguard"]["tunnels"]), "address": "%s/24" % next(sub.hosts()),
-            "port": next(p for p in range(51820, 52000) if p not in ports), "endpoint": pub[0] if pub else "",
-            "client_routes": [n["network"] for n in nets if not n["public"] and not n["wan"]]}
+    managed = wg_managed_names(cfg)
+    return {"name": wg_free_name(cfg), "address": "%s/24" % next(sub.hosts()),
+            "port": next(p for p in range(51820, 52000) if p not in ports and not wg_udp_port_user(p, "")),
+            "endpoint": pub[0] if pub else "",
+            "client_routes": [n["network"] for n in nets if not n["public"] and not n["wan"] and n["iface"] not in managed]}
 
 
-def validate_wg_tunnel(data, others, cfg, tid=None):
+def validate_wg_tunnel(data, others, cfg, tid=None, checks=True):
+    """checks=False (loading the saved config) only normalises: a running tunnel must never be dropped because its
+    own interface or port now shows up on the host."""
     t = {"id": tid or uuid.uuid4().hex[:8], "enabled": bool(data.get("enabled", True)), "nat": bool(data.get("nat", True))}
     t["name"] = str(data.get("name", "")).strip()
     if not WG_NAME_RE.match(t["name"]):
@@ -3451,6 +3708,9 @@ def validate_wg_tunnel(data, others, cfg, tid=None):
     t["dns"] = [x for x in _as_list(data.get("dns", [])) if x.strip()]
     if any(not _is_ip(x) for x in t["dns"]):
         raise ApiError("DNS servers must be IP addresses")
+    t["peers"] = []
+    if not checks:
+        return t
     for o in others:
         if o["name"] == t["name"]:
             raise ApiError("a tunnel named %s already exists" % t["name"])
@@ -3458,14 +3718,26 @@ def validate_wg_tunnel(data, others, cfg, tid=None):
             raise ApiError("port %d is used by tunnel %s" % (t["port"], o["name"]))
         if ipaddress.ip_interface(o["address"]).network.overlaps(itf.network):
             raise ApiError("%s overlaps tunnel %s" % (itf.network, o["name"]))
+    known = next((x for x in cfg["wireguard"]["tunnels"] if x["id"] == t["id"]), None)
+    if not known or known["name"] != t["name"]:  # a name new to pve-gateway: never take over someone else's interface
+        if not wg_owned_by(t["name"], t["id"]):
+            raise ApiError("/etc/wireguard/%s.conf exists and isn't managed by pve-gateway - pick another name" % t["name"])
+        if wg_conf_owner(t["name"]) is None and wg_link_exists(t["name"]):
+            raise ApiError("interface %s already exists on this host and isn't managed by pve-gateway - pick another name"
+                           % t["name"])
+    managed = wg_managed_names(cfg, [t["name"]] + [o["name"] for o in others])
     for n in host_networks():
-        if ipaddress.ip_network(n["network"]).overlaps(itf.network):
+        if n["iface"] not in managed and ipaddress.ip_network(n["network"]).overlaps(itf.network):
             raise ApiError("%s overlaps the host network on %s - pick another subnet" % (itf.network, n["iface"]))
-    t["peers"] = []
+    who = wg_udp_port_user(t["port"], known["name"] if known else t["name"])
+    if who:
+        raise ApiError("UDP port %d is already in use on this host (%s) - pick another port" % (t["port"], who))
     return t
 
 
-def validate_wg_peer(data, tunnel, pid=None):
+def validate_wg_peer(data, tunnel, pid=None, others=(), checks=True):
+    """others: the other tunnels (their networks and routes must not overlap this peer's).
+    checks=False when loading the saved config (see validate_wg_tunnel)."""
     p = {"id": pid or uuid.uuid4().hex[:8], "enabled": bool(data.get("enabled", True)), "psk": bool(data.get("psk", True))}
     p["name"] = str(data.get("name", "")).strip()
     if not p["name"] or not NAME_RE.match(p["name"]):
@@ -3484,7 +3756,8 @@ def validate_wg_peer(data, tunnel, pid=None):
             ip = ipaddress.IPv4Interface(addr if "/" in addr else addr + "/32").ip
         except ValueError:
             raise ApiError("address must be an IP in %s" % net)
-        if ip not in net or ip in taken or ip in (net.network_address, net.broadcast_address):
+        # loading the saved config (checks=False) keeps a peer even if its address no longer fits the tunnel
+        if checks and (ip not in net or ip in taken or ip in (net.network_address, net.broadcast_address)):
             raise ApiError("%s is not a free address in %s" % (ip, net))
     p["address"] = "%s/32" % ip
     p["allowed_ips"] = parse_networks(data.get("allowed_ips", [])) if p["kind"] == "site" else []
@@ -3505,12 +3778,59 @@ def validate_wg_peer(data, tunnel, pid=None):
     for o in tunnel["peers"]:
         if o["id"] != p["id"] and p["public_key"] and o["public_key"] == p["public_key"]:
             raise ApiError("this public key is already used by peer %s" % o["name"])
+    if checks:
+        wg_check_allowed_ips(p, tunnel, others)
     return p
 
 
+def wg_check_allowed_ips(p, tunnel, others):
+    """A site's networks become routes into the tunnel (wg-quick: ip route add <net> dev <tunnel>). Overlaps make that
+    fail (RTNETLINK answers: File exists -> wg-quick exits 2 and removes the interface) or take a network away from
+    the host, so they are refused here instead."""
+    tnet = ipaddress.ip_interface(tunnel["address"]).network
+    managed = {tunnel["name"]} | {o["name"] for o in others}
+    routes = None
+    for s in p["allowed_ips"]:
+        n = ipaddress.ip_network(s)
+        if n.version == 6:
+            if ipv6_disabled():
+                raise ApiError("%s is IPv6, but IPv6 is turned off on this host" % n)
+            continue
+        if n.prefixlen == 0:
+            raise ApiError("a site's networks can't include the default route (0.0.0.0/0) - list its LAN subnets")
+        if n.overlaps(tnet):
+            raise ApiError("%s overlaps the tunnel network %s" % (n, tnet))
+        for o in tunnel["peers"]:
+            if o["id"] != p["id"]:
+                for x in [o["address"]] + o["allowed_ips"]:
+                    if ipaddress.ip_network(x).version == 4 and n.overlaps(ipaddress.ip_network(x)):
+                        raise ApiError("%s overlaps %s of peer %s" % (n, x, o["name"]))
+        for ot in others:
+            if n.overlaps(ipaddress.ip_interface(ot["address"]).network):
+                raise ApiError("%s overlaps tunnel %s" % (n, ot["name"]))
+            for o in ot["peers"]:
+                for x in o["allowed_ips"]:
+                    if ipaddress.ip_network(x).version == 4 and n.overlaps(ipaddress.ip_network(x)):
+                        raise ApiError("%s overlaps %s of peer %s on tunnel %s" % (n, x, o["name"], ot["name"]))
+        for h in host_networks():
+            if h["iface"] not in managed and n.overlaps(ipaddress.ip_network(h["network"])):
+                raise ApiError("%s overlaps the host network %s on %s - routing it into the tunnel would cut it off"
+                               % (n, h["network"], h["iface"]))
+        if routes is None:
+            rc, out = sh(["ip", "-4", "route"])
+            routes = out.splitlines() if rc == 0 else []
+        for line in routes:
+            f = line.split()
+            dev = f[f.index("dev") + 1] if "dev" in f else ""
+            dst = f[0] if f and f[0] != "default" else ""
+            if dst and dev not in managed and ipaddress.ip_network(dst if "/" in dst else dst + "/32") == n:
+                raise ApiError("a route to %s already exists (dev %s) - wg-quick would fail with "
+                               "'RTNETLINK answers: File exists'" % (n, dev))
+
+
 def wg_server_conf(t):
-    out = ["# Generated by pve-gateway %s - managed in the web UI (VPN tab); changes here are overwritten." % VERSION,
-           "[Interface]", "Address = %s" % t["address"], "ListenPort = %d" % t["port"],
+    out = [WG_MARK + t["id"], "# Generated by pve-gateway %s - managed in the web UI (VPN tab); changes here are overwritten."
+           % VERSION, "[Interface]", "Address = %s" % t["address"], "ListenPort = %d" % t["port"],
            "PrivateKey = %s" % wg_secret(t["id"] + ".key")]
     for p in t["peers"]:
         if not p["enabled"] or not p["public_key"]:
@@ -3547,63 +3867,292 @@ def wg_client_conf(t, p):
     return "\n".join(out) + "\n"
 
 
-def wg_conf_path(t):
-    p = "/etc/wireguard/%s.conf" % t["name"]
-    return MOCK.path_for(p) if MOCK else p
-
-
 def wg_is_up(name):
     return sh(["wg", "show", name])[0] == 0
 
 
-def apply_wg(cfg, old=None):
-    """Write /etc/wireguard/<name>.conf (0600), bring tunnels up/down, sync peers without dropping sessions."""
-    if not cfg["wireguard"]["tunnels"] and not (old and old["wireguard"]["tunnels"]):
+def wg_unit(name):
+    return "wg-quick@%s" % name
+
+
+def wg_unit_state(name):
+    rc, out = sh(["systemctl", "is-active", wg_unit(name)])
+    lines = out.strip().splitlines()
+    return lines[-1].strip() if lines and not lines[-1].startswith("(") else ("active" if rc == 0 else "inactive")
+
+
+def wg_unit_settled(name):
+    """At boot systemd may be starting wg-quick@<name> right now: wait for it instead of starting it a second time
+    (that fails with "wg0 already exists")."""
+    st = wg_unit_state(name)
+    for _ in range(20):
+        if st not in ("activating", "deactivating", "reloading"):
+            break
+        time.sleep(0.5)
+        st = wg_unit_state(name)
+    return st
+
+
+def wg_journal(name):
+    rc, out = sh(["journalctl", "-u", wg_unit(name), "-n", "12", "--no-pager", "-o", "cat"])
+    return scrub(out).strip() if rc == 0 else ""
+
+
+def wg_write_conf(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def wg_record(name, ok, action, user, reason, error="", rollback=""):
+    WG_STATE[name] = {"t": time.time(), "ok": ok, "action": action, "error": scrub(error)[-500:], "rollback": rollback,
+                      "by": user, "reason": reason}
+    if ok:
+        WG_RECOVER.pop(name, None)
+    log("wireguard %s: %s %s (by %s, %s)%s%s" % (name, action, "done" if ok else "FAILED", user, reason,
+                                                ": " + scrub(error)[-300:] if error else "",
+                                                "; rollback: " + rollback if rollback else ""), "info" if ok else "error")
+
+
+def wg_diff(old, t):
+    """What changed in a tunnel, without keys (for the log)."""
+    if old is None:
+        return ["new tunnel %s %s UDP %d" % (t["name"], t["address"], t["port"])]
+    out = ["%s %s -> %s" % (k, old[k], t[k]) for k in ("name", "address", "port", "enabled", "nat", "endpoint", "dns",
+                                                         "client_routes") if old.get(k) != t.get(k)]
+    op, np_ = {p["id"]: p for p in old["peers"]}, {p["id"]: p for p in t["peers"]}
+    out += ["+peer %s" % np_[i]["name"] for i in np_ if i not in op]
+    out += ["-peer %s" % op[i]["name"] for i in op if i not in np_]
+    for i in set(op) & set(np_):
+        ch = [k for k in ("name", "address", "allowed_ips", "endpoint", "keepalive", "enabled") if op[i].get(k) != np_[i].get(k)]
+        if op[i].get("public_key") != np_[i].get("public_key"):
+            ch.append("public key")
+        if ch:
+            out.append("~peer %s (%s)" % (np_[i]["name"], ", ".join(ch)))
+    return out
+
+
+def wg_needs_restart(old, t):
+    """wg syncconf changes keys, port and peers; the address is wg-quick's part and needs a restart.
+    (The tunnel's DNS only goes into client configs.)"""
+    return old is None or old["address"] != t["address"]
+
+
+def wg_stop(name):
+    """Stop through systemd; an interface started outside it (older pve-gateway versions ran wg-quick up directly)
+    is taken down with wg-quick. Returns an error or None."""
+    if wg_unit_settled(name) in ("active", "failed"):
+        rc, out = run(["systemctl", "stop", wg_unit(name)], timeout=60)
+        if rc != 0:
+            return "systemctl stop %s failed: %s" % (wg_unit(name), scrub(out))
+    if wg_is_up(name):
+        rc, out = run(["wg-quick", "down", name], timeout=60)
+        if rc != 0:
+            return "wg-quick down %s failed: %s" % (name, scrub(out))
+    return None
+
+
+def wg_start(name, restart=False):
+    """Start (or restart) one tunnel through systemd, the single owner of the interface. Returns an error or None."""
+    st = wg_unit_settled(name)
+    if wg_is_up(name) and st != "active":  # running outside systemd: hand it over instead of failing on "already exists"
+        rc, out = run(["wg-quick", "down", name], timeout=60)
+        if rc != 0:
+            return "wg-quick down %s failed: %s" % (name, scrub(out))
+        st = "inactive"
+    if st == "failed":
+        run(["systemctl", "reset-failed", wg_unit(name)], check_only=True)
+    if st == "active" and not restart and wg_is_up(name):
+        return None  # already running: never start it twice
+    rc, out = run(["systemctl", "restart" if st == "active" else "start", wg_unit(name)], timeout=60)
+    if rc != 0 or not wg_is_up(name):
+        detail = wg_journal(name) or scrub(out)
+        return (detail or "the interface did not come up")[-600:]
+    return None
+
+
+def wg_sync(name):
+    """Apply peers / keys / port to a running interface without dropping sessions. Returns an error or None."""
+    rc, stripped = run(["wg-quick", "strip", name], check_only=True, secret=True)
+    if rc != 0 or "[Interface]" not in stripped:
+        return "wg-quick strip failed (exit %d): %s" % (rc, scrub(stripped)[-300:])
+    tmp = os.path.join(os.path.dirname(wg_conf_path(name)), ".%s.strip" % name)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(stripped + "\n")
+        rc, out = run(["wg", "syncconf", name, tmp], secret=True)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return None if rc == 0 else "wg syncconf failed (exit %d): %s" % (rc, scrub(out)[-300:])
+
+
+def wg_wanted_routes(t):
+    return {str(ipaddress.ip_network(x)) for p in t["peers"] if p["enabled"] and p["public_key"]
+            for x in [p["address"]] + p["allowed_ips"] if ipaddress.ip_network(x).version == 4}
+
+
+def wg_routes(name):
+    """IPv4 routes through the interface, without its own connected network."""
+    rc, out = sh(["ip", "-4", "route", "show", "dev", name])
+    res = set()
+    for line in out.splitlines() if rc == 0 else []:
+        f = line.split()
+        if f and "proto kernel" not in line and f[0] != "default":
+            res.add(str(ipaddress.ip_network(f[0] if "/" in f[0] else f[0] + "/32", strict=False)))
+    return res
+
+
+def wg_reconcile_routes(t):
+    """wg syncconf doesn't touch routes: add the AllowedIPs routes that are missing and drop the ones no peer has any
+    more - only on this tunnel's own interface. Returns an error or None."""
+    want, have = wg_wanted_routes(t), wg_routes(t["name"])
+    errs = []
+    for n in sorted(want - have):
+        rc, out = run(["ip", "-4", "route", "replace", n, "dev", t["name"]])
+        if rc != 0:
+            errs.append("route %s: %s" % (n, out))
+    for n in sorted(have - want):
+        rc, out = run(["ip", "-4", "route", "del", n, "dev", t["name"]])
+        if rc != 0:
+            errs.append("route %s: %s" % (n, out))
+    return "; ".join(errs) or None
+
+
+def wg_rollback(name, previous, was_up):
+    """Put back the config that was there before and bring the tunnel back to its previous state. Returns a status."""
+    path = wg_conf_path(name)
+    if previous is None:
+        err = wg_stop(name) if wg_is_up(name) else None
+        return "new tunnel, nothing to restore; its config stays in /etc/wireguard/%s.conf for inspection%s" % (
+            name, " (stop failed: %s)" % err if err else "")
+    wg_write_conf(path, previous)
+    if not was_up:
+        err = wg_stop(name) if wg_is_up(name) else None
+        return "previous config restored, the tunnel stays down as before" + (" (stop failed: %s)" % err if err else "")
+    err = wg_sync(name) if wg_is_up(name) else wg_start(name)
+    if err:
+        return "previous config restored, but the tunnel did not come back: %s" % err[-300:]
+    return "previous config restored and the tunnel is up again"
+
+
+def wg_apply_one(t, old, user, reason):
+    """Bring one tunnel to the wanted state, touching it only if something changed. Returns an error or None."""
+    name, path = t["name"], wg_conf_path(t)
+    if not wg_owned_by(name, t["id"]):
+        err = "/etc/wireguard/%s.conf isn't managed by pve-gateway - not touching it (rename the tunnel)" % name
+        wg_record(name, False, "apply", user, reason, err)
+        return "WireGuard %s: %s" % (name, err)
+    text, current = wg_server_conf(t), _read(path)
+    up = wg_is_up(name)
+    if DRY_RUN:
+        log("[dry-run] wireguard %s: would %s (%s)" % (name, "update" if current != text else "keep", ", ".join(wg_diff(old, t))))
+        return None
+    if not t["enabled"]:
+        if current != text:
+            wg_write_conf(path, text)
+        if up or wg_unit_state(name) == "active":
+            err = wg_stop(name)
+            wg_record(name, not err, "stop", user, reason, err or "")
+            if err:
+                return "WireGuard %s: %s" % (name, err)
+        run(["systemctl", "disable", wg_unit(name)], check_only=True)
+        return None
+    if current == text and up:  # unchanged and running: never restart it
+        err = wg_reconcile_routes(t)
+        if err:
+            log("wireguard %s: %s" % (name, err), "warn")
+        return None
+    if not wg_module_ok():
+        err = "the wireguard kernel module is not available - run: modprobe wireguard (and check the running kernel)"
+        wg_record(name, False, "start", user, reason, err)
+        return "WireGuard %s: %s" % (name, err)
+    if current is not None and current != text:
+        wg_write_conf(path + ".prev", current)  # kept for a manual look as well as for the rollback below
+    wg_write_conf(path, text)
+    action = "restart" if up and wg_needs_restart(old, t) else "sync" if up else "start"
+    if action == "sync":
+        err = wg_sync(name)
+        untouched = bool(err) and err.startswith("wg-quick strip")  # syncconf never ran: the tunnel kept running as it was
+        err = err or wg_reconcile_routes(t)
+    else:
+        err, untouched = wg_start(name, restart=up), False
+    diff = ", ".join(wg_diff(old, t))
+    if err and untouched:
+        wg_write_conf(path, current)
+        rb = "previous config restored; the running tunnel was not changed"
+        wg_record(name, False, action + (" (%s)" % diff if diff else ""), user, reason, err, rb)
+        return "WireGuard %s: %s - %s" % (name, err[-300:], rb)
+    if err:
+        rb = wg_rollback(name, current, up)
+        wg_record(name, False, action + (" (%s)" % diff if diff else ""), user, reason, err, rb)
+        return "WireGuard %s: %s - %s" % (name, err[-300:], rb)
+    rc, out = run(["systemctl", "enable", wg_unit(name)], check_only=True)  # comes back after a reboot
+    if rc != 0:
+        log("wireguard %s: systemctl enable failed: %s" % (name, out), "warn")
+    wg_record(name, True, action + (" (%s)" % diff if diff else ""), user, reason)
+    return None
+
+
+def wg_remove(t, user, why):
+    """Stop a tunnel pve-gateway no longer has and set its config aside. Unmanaged ones are never touched."""
+    name = t["name"]
+    if not wg_owned_by(name, t["id"]):
+        log("wireguard %s: not removing it - /etc/wireguard/%s.conf isn't managed by pve-gateway" % (name, name), "warn")
+        return None
+    err = wg_stop(name)
+    if err:
+        wg_record(name, False, "remove", user, why, err, "its config is kept")
+        return "WireGuard %s: could not stop it: %s" % (name, err)
+    run(["systemctl", "disable", wg_unit(name)], check_only=True)
+    path = wg_conf_path(name)
+    if os.path.exists(path):
+        os.replace(path, path + ".removed")  # 0600, out of wg-quick's way, recoverable by hand
+    if os.path.exists(path + ".prev"):
+        os.remove(path + ".prev")
+    wg_record(name, True, "remove (interface deleted: %s)" % why, user, why)
+    return None
+
+
+def apply_wg(cfg, old=None, user="system", reason="config change", only=None):
+    """Write /etc/wireguard/<name>.conf (0600) and bring each tunnel to its wanted state through systemd.
+    Tunnels are independent: one that fails is rolled back and reported, the others are still applied.
+    Peer changes are synced in place (sessions stay up). With old given, tunnels that are the same in both are not
+    touched at all; without it (startup) every tunnel is checked, and running unchanged ones are left alone.
+    only: apply just these tunnel ids, changed or not (auto-recovery). Returns an error string or None."""
+    new_ts = cfg["wireguard"]["tunnels"]
+    old_ts = (old or {}).get("wireguard", {}).get("tunnels", [])
+    if not new_ts and not old_ts:
         return None
     if not wg_installed():
         return "wireguard-tools is not installed - click Install or run: apt install wireguard-tools"
-    names = {t["name"] for t in cfg["wireguard"]["tunnels"]}
-    for t in (old or {}).get("wireguard", {}).get("tunnels", []):
-        if t["name"] not in names:  # tunnel removed
-            if wg_is_up(t["name"]):
-                run(["wg-quick", "down", t["name"]])
-            run(["systemctl", "disable", "wg-quick@%s" % t["name"]])
+    with WG_LOCK:
+        errors, old_by, new_by = [], {t["id"]: t for t in old_ts}, {t["id"]: t for t in new_ts}
+        if only is None:
+            for ot in old_ts:
+                nt = new_by.get(ot["id"])
+                if not nt or nt["name"] != ot["name"]:
+                    err = wg_remove(ot, user, "tunnel deleted" if not nt else "renamed to %s" % nt["name"])
+                    if err:
+                        errors.append(err)
+        for t in new_ts:
+            if only is not None and t["id"] not in only:
+                continue
+            if only is None and old is not None and old_by.get(t["id"]) == t:
+                continue  # unchanged: a change to another tunnel (or to DHCP / NAT / nginx / firewall) never touches it
             try:
-                os.remove(wg_conf_path(t))
-            except OSError:
-                pass
-    for t in cfg["wireguard"]["tunnels"]:
-        if DRY_RUN:
-            log("[dry-run] would write %s" % wg_conf_path(t))
-            continue
-        path = wg_conf_path(t)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(wg_server_conf(t))
-        os.replace(path + ".tmp", path)
-        up = wg_is_up(t["name"])
-        if t["enabled"]:
-            if up:  # reload peers in place: established sessions keep running
-                rc, stripped = run(["wg-quick", "strip", t["name"]], check_only=True)
-                tmp = os.path.join(os.path.dirname(path), ".%s.strip" % t["name"])
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(stripped + "\n")
-                rc, out = run(["wg", "syncconf", t["name"], tmp])
-                os.remove(tmp)
-            else:
-                rc, out = run(["wg-quick", "up", t["name"]])
-            if rc != 0:
-                return "WireGuard %s: %s" % (t["name"], out[-300:])
-            run(["systemctl", "enable", "wg-quick@%s" % t["name"]])
-        else:
-            if up:
-                run(["wg-quick", "down", t["name"]])
-            run(["systemctl", "disable", "wg-quick@%s" % t["name"]])
-    log("wireguard: %s" % ", ".join("%s %s (%d peers)" % (t["name"], "up" if t["enabled"] else "down", len(t["peers"]))
-                                    for t in cfg["wireguard"]["tunnels"]) or "no tunnels")
-    return None
+                err = wg_apply_one(t, old_by.get(t["id"]), user, reason)
+            except OSError as e:
+                err = "WireGuard %s: %s" % (t["name"], e)
+                wg_record(t["name"], False, "apply", user, reason, str(e))
+            if err:
+                errors.append(err)
+        return "; ".join(errors) or None
 
 
 def wg_status(t):
@@ -3620,6 +4169,86 @@ def wg_status(t):
     return res
 
 
+def wg_health(t):
+    """[{"name", "status", "detail"}] for one tunnel. A missing handshake is only information: peers that are offline
+    are normal, and never a reason to restart a working tunnel."""
+    name, res = t["name"], []
+
+    def add(item, status, detail=""):
+        res.append({"name": item, "status": status, "detail": detail})
+    owner = wg_conf_owner(name)
+    add("config file", "ok" if owner in (t["id"], "legacy") else "fail",
+        "/etc/wireguard/%s.conf" % name if owner in (t["id"], "legacy") else
+        "missing - save the tunnel again to rewrite it" if owner is None else "not managed by pve-gateway")
+    if t["enabled"]:
+        rc, link = sh(["ip", "-o", "link", "show", "dev", name])
+        if rc != 0:
+            add("interface", "fail", "missing - check the last apply below and: journalctl -u wg-quick@%s" % name)
+        else:
+            flags = re.search(r"<([^>]*)>", link)
+            admin = flags and "UP" in flags.group(1).split(",")
+            add("interface", "ok" if admin else "fail", "up" if admin else "administratively down - run: ip link set %s up" % name)
+            port = wg_listen_port(name)
+            add("listen port", "ok" if port == t["port"] else "fail", "UDP %d" % t["port"] if port == t["port"] else
+                "listening on %s, expected %d - save the tunnel again" % (port, t["port"]))
+            missing = wg_wanted_routes(t) - wg_routes(name)
+            add("routes", "fail" if missing else "ok", "missing: %s - save the tunnel again" % ", ".join(sorted(missing))
+                if missing else "%d route(s) into the tunnel" % len(wg_wanted_routes(t)))
+            stt = wg_status(t)
+            online = sum(1 for x in stt["peers"].values() if x["online"])
+            add("handshakes", "info", "%d/%d peers with a handshake in the last 3 minutes" % (online, len(t["peers"])))
+        unit = wg_unit_state(name)
+        add("systemd unit", "ok" if unit == "active" else "warn", "wg-quick@%s %s" % (name, unit))
+    else:
+        add("state", "info", "disabled")
+    last = WG_STATE.get(name)
+    if last:
+        add("last apply", "ok" if last["ok"] else "fail", "%s %s ago by %s (%s)%s%s" % (
+            last["action"], fmt_age(time.time() - last["t"]), last["by"], last["reason"],
+            " - " + last["error"] if last["error"] else "", " - rollback: " + last["rollback"] if last["rollback"] else ""))
+    r = WG_RECOVER.get(name)
+    if r and r["tries"]:
+        add("auto-recovery", "fail" if r["gave_up"] else "warn", "gave up after %d attempts in 24 h - fix the cause, then "
+            "save the tunnel" % len(r["tries"]) if r["gave_up"] else "%d attempt(s) in 24 h, next in %s"
+            % (len(r["tries"]), fmt_age(max(0, r["next"] - time.time()))))
+    return res
+
+
+def wg_recover_tick():
+    """Watchdog: bring back an enabled tunnel whose interface vanished, with a growing pause between tries and a daily
+    limit - never a restart loop, and never because of missing handshakes."""
+    cfg = STATE["cfg"]
+    if not cfg["wireguard"].get("auto_recover") or DRY_RUN:
+        return
+    now = time.time()
+    for t in cfg["wireguard"]["tunnels"]:
+        if not t["enabled"]:
+            continue
+        name = t["name"]
+        r = WG_RECOVER.setdefault(name, {"tries": [], "next": 0, "gave_up": False})
+        if wg_is_up(name) or wg_unit_state(name) in ("activating", "deactivating", "reloading"):
+            continue
+        r["tries"] = [x for x in r["tries"] if now - x < 86400]
+        if r["gave_up"] or now < r["next"]:
+            continue
+        if len(r["tries"]) >= WG_RECOVER_MAX:
+            r["gave_up"] = True
+            log("wireguard %s: auto-recovery gave up after %d attempts in 24 h" % (name, len(r["tries"])), "error")
+            send_alert("WireGuard %s is down" % name, "Auto-recovery gave up after %d attempts in 24 hours. "
+                       "Check: journalctl -u wg-quick@%s" % (len(r["tries"]), name))
+            continue
+        if not WG_LOCK.acquire(blocking=False):  # someone is changing WireGuard right now
+            continue
+        try:
+            r["tries"].append(now)
+            r["next"] = now + WG_RECOVER_DELAYS[min(len(r["tries"]) - 1, len(WG_RECOVER_DELAYS) - 1)]
+            apply_wg(cfg, cfg, "watchdog", "auto-recovery: interface %s is down" % name, only={t["id"]})
+            if name in WG_RECOVER:  # still failing (a success clears it)
+                WG_RECOVER[name] = r
+        finally:
+            WG_LOCK.release()
+
+
 def wg_install():
     if WG_JOB.get("state") == "pending":
         return
@@ -3633,21 +4262,13 @@ def wg_install():
     threading.Thread(target=job, daemon=True).start()
 
 
-def wg_save(new, old, user, what):
-    """Apply WireGuard + the iptables side (NAT / forwarding / firewall port), then save."""
+def wg_save(new, old, user, what, forget=(), dry_run=False):
+    """Apply WireGuard + the iptables side (NAT / forwarding / firewall port) as one transaction, then save. Keys of
+    removed tunnels / peers (forget) are deleted only after everything worked, so a rollback still has them."""
     with LOCK:
-        err = apply_wg(new, old)
-        if err:
-            apply_wg(old, new)
-            raise ApiError(err, 500)
-        err = apply_rules(new)
-        if not err and new["firewall"]["enabled"]:
-            err = apply_fw(new)
-        if err:
-            raise ApiError(err, 500)
-        save_config(new)
-        STATE["cfg"] = new
-    log("%s %s" % (user, what))
+        txn(new, user, what, old=old, safety="pre-change", dry_run=dry_run)
+        for name in forget:
+            wg_forget(name)
 
 
 # --------------------------------------------------------------------------- sdn (DHCP / IPAM / DNS)
@@ -4022,6 +4643,1557 @@ def sdn_info():
     return s
 
 
+# --------------------------------------------------------------------------- dhcp (native, per bridge)
+# DHCP for guests on an ordinary Linux bridge, without SDN: one dnsmasq per bridge (systemd pvegw-dhcp@<bridge>),
+# DHCP only (port=0: no DNS), bound to that bridge. Its config and reservations live in <config dir>/dhcp/, its
+# leases in /var/lib/pve-gateway/dhcp/. The names never clash with Proxmox SDN's dnsmasq@<zone> or dnsmasq.service.
+# Changing only reservations rewrites the hosts file and reloads the instance (SIGHUP) - no restart.
+
+DHCP_UNIT_PATH = "/etc/systemd/system/pvegw-dhcp@.service"
+DHCP_LEASE_DIR = "/var/lib/pve-gateway/dhcp"
+DHCP_MARK = "# pve-gateway managed DHCP "
+MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+DHCP_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+LEASE_RE = re.compile(r"^(?:infinite|\d{1,6}[mhd])$")
+DHCP_SEEN_DAYS = 30
+
+
+def host_path(p):
+    return MOCK.path_for(p) if MOCK else p
+
+
+def dhcp_unit(bridge):
+    return "pvegw-dhcp@%s" % bridge
+
+
+def dhcp_conf_path(bridge):
+    return os.path.join(CONF_DIR, "dhcp", bridge + ".conf")
+
+
+def dhcp_hosts_path(bridge):
+    return os.path.join(CONF_DIR, "dhcp", bridge + ".hosts")
+
+
+def dhcp_lease_path(bridge):
+    return os.path.join(DHCP_LEASE_DIR, bridge + ".leases")
+
+
+def dhcp_unit_text():
+    return """# Generated by pve-gateway - native DHCP, one instance per bridge (pvegw-dhcp@<bridge>)
+[Unit]
+Description=pve-gateway DHCP on %%i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/dnsmasq --test -C %s/dhcp/%%i.conf
+ExecStart=/usr/sbin/dnsmasq -k -C %s/dhcp/%%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""" % (CONF_DIR, CONF_DIR)
+
+
+def _ip(v, what):
+    try:
+        return ipaddress.IPv4Address(str(v).strip())
+    except ValueError:
+        raise ApiError("%s must be an IPv4 address" % what)
+
+
+def host_resolvers():
+    """The host's own DNS servers (resolv.conf, loopback skipped): the default DNS for DHCP clients."""
+    res = []
+    for line in (_read(host_path("/etc/resolv.conf")) or "").splitlines():
+        m = re.match(r"^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)\s*$", line)
+        if m and not ipaddress.IPv4Address(m.group(1)).is_loopback:
+            res.append(m.group(1))
+    return res[:3] or ["1.1.1.1", "9.9.9.9"]
+
+
+def bridge_networks(bridge):
+    return [x for x in host_networks() if x["iface"] == bridge]
+
+
+def _excl(v, subnet):
+    """Exclusions: one IP or a-b per item -> normalised strings inside the subnet."""
+    out = []
+    for item in _as_list(v):
+        item = str(item).strip()
+        if not item:
+            continue
+        a, _, b = item.partition("-")
+        lo, hi = _ip(a, "exclusion %s" % item), _ip(b or a, "exclusion %s" % item)
+        if hi < lo or lo not in subnet or hi not in subnet:
+            raise ApiError("exclusion %s must be an address or a range a-b inside %s" % (item, subnet))
+        out.append(str(lo) if lo == hi else "%s-%s" % (lo, hi))
+    return out[:64]
+
+
+def dhcp_ranges(n):
+    """The pool minus exclusions -> [(first, last)] (dnsmasq gets one dhcp-range per piece)."""
+    skip = []
+    for e in n["exclusions"]:
+        a, _, b = e.partition("-")
+        skip.append((int(ipaddress.IPv4Address(a)), int(ipaddress.IPv4Address(b or a))))
+    pieces, cur = [], int(ipaddress.IPv4Address(n["start"]))
+    end = int(ipaddress.IPv4Address(n["end"]))
+    for a, b in sorted(skip):
+        if b < cur or a > end:
+            continue
+        if a > cur:
+            pieces.append((cur, a - 1))
+        cur = max(cur, b + 1)
+    if cur <= end:
+        pieces.append((cur, end))
+    return [(str(ipaddress.IPv4Address(a)), str(ipaddress.IPv4Address(b))) for a, b in pieces]
+
+
+def validate_dhcp_res(data, net, others, rid=None, checks=True):
+    """A reservation: this MAC always gets this IP (and hostname)."""
+    if not isinstance(data, dict):
+        raise ApiError("reservation must be an object")
+    r = {"id": rid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", r["id"]):
+        raise ApiError("invalid id")
+    r["mac"] = str(data.get("mac", "")).strip().lower().replace("-", ":")
+    if not MAC_RE.match(r["mac"]):
+        raise ApiError("MAC address must look like bc:24:11:12:34:56")
+    if int(r["mac"][:2], 16) & 1:
+        raise ApiError("%s is a multicast MAC address, not a network card" % r["mac"])
+    ip = _ip(data.get("ip", ""), "IP address")
+    subnet = ipaddress.IPv4Network(net["subnet"])
+    if ip not in subnet or ip in (subnet.network_address, subnet.broadcast_address):
+        raise ApiError("%s is not a usable address in %s" % (ip, subnet))
+    r["ip"] = str(ip)
+    r["hostname"] = str(data.get("hostname", "") or "").strip().lower()
+    if r["hostname"] and not DHCP_HOST_RE.match(r["hostname"]):
+        raise ApiError("hostname: letters, digits and - only (one label, max 63), e.g. web-01")
+    r["name"] = str(data.get("name", "") or "").strip()
+    if not NAME_RE.match(r["name"]):
+        raise ApiError("name: max 40 chars, letters/digits/space/_.:/@+- only")
+    vmid = str(data.get("vmid", "") or "").strip()
+    if vmid and not re.match(r"^\d{3,9}$", vmid):
+        raise ApiError("VM / CT ID must be a number like 100")
+    r["vmid"] = int(vmid) if vmid else None
+    r["nic"] = str(data.get("nic", "") or "").strip()
+    if r["nic"] and not re.match(r"^net\d{1,2}$", r["nic"]):
+        raise ApiError("network device must look like net0")
+    if not checks:
+        return r
+    if r["ip"] == net["gateway"]:
+        raise ApiError("%s is the gateway address" % r["ip"])
+    for x in bridge_networks(net["bridge"]):
+        if x["ip"] == r["ip"]:
+            raise ApiError("%s is the address of %s itself" % (r["ip"], net["bridge"]))
+    for o in others:
+        who = o["name"] or o["hostname"] or o["mac"]
+        if o["ip"] == r["ip"]:
+            raise ApiError("%s is already reserved for %s" % (r["ip"], who))
+        if o["mac"] == r["mac"]:
+            raise ApiError("MAC %s already has a reservation (%s, %s)" % (r["mac"], o["ip"], who))
+        if r["hostname"] and o["hostname"] == r["hostname"]:
+            raise ApiError("hostname %s is already used by %s" % (r["hostname"], o["ip"]))
+    return r
+
+
+def validate_dhcp_net(data, others, cfg, nid=None, checks=True, reservations=None):
+    """A DHCP network on one bridge. checks=False (loading the config) only normalises. reservations: the list to
+    keep (edits of the network itself don't send them)."""
+    if not isinstance(data, dict):
+        raise ApiError("DHCP network must be an object")
+    n = {"id": nid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", n["id"]):
+        raise ApiError("invalid id")
+    n["bridge"] = str(data.get("bridge", "") or "").strip()
+    if not IFACE_RE.match(n["bridge"]):
+        raise ApiError("choose the bridge the guests are on, e.g. vmbr1")
+    n["enabled"] = bool(data.get("enabled", True))
+    n["comment"] = " ".join(str(data.get("comment", "") or "").split())[:120]
+    start, end = _ip(data.get("start", ""), "range start"), _ip(data.get("end", ""), "range end")
+    if end < start:
+        raise ApiError("the range must go from the lower to the higher address")
+    if int(end) - int(start) > 65535:
+        raise ApiError("the range is too large (max 65536 addresses)")
+    nets = bridge_networks(n["bridge"]) if checks else []
+    if checks:
+        if n["bridge"] not in list_ifaces():
+            raise ApiError("interface %s does not exist on this host" % n["bridge"])
+        if not nets:
+            raise ApiError("bridge %s has no IPv4 address - give it one in Proxmox (System > Network) first" % n["bridge"])
+        hit = [x for x in nets if start in ipaddress.IPv4Network(x["network"])]
+        if not hit:
+            raise ApiError("the range %s-%s is not inside a subnet of %s (%s)" % (
+                start, end, n["bridge"], ", ".join(x["cidr"] for x in nets)))
+        subnet = ipaddress.IPv4Network(hit[0]["network"])
+    else:
+        try:
+            subnet = ipaddress.IPv4Network(str(data.get("subnet", "")), strict=False)
+        except ValueError:
+            raise ApiError("invalid subnet")
+    if start not in subnet or end not in subnet:
+        raise ApiError("the range %s-%s is not inside %s" % (start, end, subnet))
+    if subnet.prefixlen > 30:
+        raise ApiError("subnet %s is too small for DHCP" % subnet)
+    n["subnet"], n["start"], n["end"] = str(subnet), str(start), str(end)
+    n["exclusions"] = _excl(data.get("exclusions", []), subnet)
+    if start == subnet.network_address or end == subnet.broadcast_address:
+        raise ApiError("the range includes the network or broadcast address of %s" % subnet)
+    gw = str(data.get("gateway", "") or "").strip()
+    if gw:
+        if _ip(gw, "gateway") not in subnet:
+            raise ApiError("gateway %s is not in %s" % (gw, subnet))
+        n["gateway"] = str(_ip(gw, "gateway"))
+    else:  # default: the bridge's own address (guests route through this host)
+        own = [x["ip"] for x in nets if ipaddress.IPv4Address(x["ip"]) in subnet]
+        n["gateway"] = own[0] if own else ""
+    dns = [str(_ip(x, "DNS server %s" % x)) for x in _as_list(data.get("dns", [])) if str(x).strip()]
+    n["dns"] = dns[:4] if dns or not checks else host_resolvers()
+    n["lease_time"] = str(data.get("lease_time", "12h") or "12h").strip().lower()
+    if not LEASE_RE.match(n["lease_time"]) or n["lease_time"] in ("0m", "1m", "0h", "0d"):
+        raise ApiError("lease time like 30m, 12h, 7d or infinite (at least 2m)")
+    n["domain"] = str(data.get("domain", "") or "").strip().lower().rstrip(".")
+    if n["domain"] and not HOSTNAME_RE.match(n["domain"]):
+        raise ApiError("invalid domain name %s" % n["domain"])
+    n["known_only"] = bool(data.get("known_only", False))
+    n["allow_wan"] = bool(data.get("allow_wan", False))
+    if checks:  # addresses the pool must not hand out
+        pool = dhcp_ranges(n)
+        taken = [(x["ip"], "the address of %s" % n["bridge"]) for x in nets] + ([(n["gateway"], "the gateway")] if n["gateway"] else [])
+        for ip, what in taken:
+            if any(ipaddress.IPv4Address(a) <= ipaddress.IPv4Address(ip) <= ipaddress.IPv4Address(b) for a, b in pool):
+                raise ApiError("the range includes %s, %s - start after it or add it to the exclusions" % (ip, what))
+        if not pool:
+            raise ApiError("the exclusions leave no address in the range")
+        wan = {x["iface"] for x in host_networks() if x["wan"]}
+        if n["enabled"] and n["bridge"] in wan and not n["allow_wan"]:
+            raise ApiError("%s is the WAN interface (default route) - DHCP there would answer the provider's network; "
+                           "tick \"Allow on the WAN interface\" only if you are sure" % n["bridge"])
+        if n["bridge"] in sdn_dhcp_vnets():
+            raise ApiError("%s is an SDN VNet with Proxmox DHCP - manage its DHCP on the SDN part of this tab" % n["bridge"])
+        for o in others:
+            if o["bridge"] == n["bridge"]:
+                raise ApiError("%s already has a DHCP network (%s-%s) - edit that one" % (n["bridge"], o["start"], o["end"]))
+        if n["enabled"]:
+            busy = dhcp_port_conflicts(n["bridge"])
+            if busy:
+                raise ApiError(busy[0])
+    res = []
+    for r in (reservations if reservations is not None else data.get("reservations", [])) or []:
+        try:
+            res.append(validate_dhcp_res(r, n, res, r.get("id") if isinstance(r, dict) else None, checks=checks))
+        except ApiError as e:
+            if checks:
+                raise ApiError("reservation %s: %s - move or delete it first" % (
+                    (r.get("ip") if isinstance(r, dict) else r), e))
+            log("skipping invalid DHCP reservation %r on %s: %s" % (r, n["bridge"], e), "warn")
+    n["reservations"] = res
+    return n
+
+
+def build_dnsmasq(n, hosts_path=None):
+    lines = [DHCP_MARK + n["id"], "# Generated by pve-gateway %s - managed on the Network tab; changes here are overwritten."
+             % VERSION, "port=0", "interface=%s" % n["bridge"], "bind-interfaces", "except-interface=lo",
+             "no-resolv", "no-hosts", "dhcp-authoritative"]
+    mask = str(ipaddress.IPv4Network(n["subnet"]).netmask)
+    for a, b in dhcp_ranges(n):
+        lines.append("dhcp-range=%s,%s,%s,%s" % (a, b, mask, n["lease_time"]))
+    lines.append("dhcp-option=option:router,%s" % n["gateway"] if n["gateway"] else "dhcp-option=option:router")
+    if n["dns"]:
+        lines.append("dhcp-option=option:dns-server,%s" % ",".join(n["dns"]))
+    if n["domain"]:
+        lines += ["dhcp-option=option:domain-name,%s" % n["domain"], "domain=%s" % n["domain"]]
+    if n["known_only"]:
+        lines.append("dhcp-ignore=tag:!known")  # only MACs with a reservation get an address
+    lines += ["dhcp-hostsfile=%s" % (hosts_path or dhcp_hosts_path(n["bridge"])),
+              "dhcp-leasefile=%s" % dhcp_lease_path(n["bridge"]), "pid-file=/run/pvegw-dhcp-%s.pid" % n["bridge"],
+              "log-facility=-"]  # stderr -> the journal of pvegw-dhcp@<bridge>
+    return "\n".join(lines) + "\n"
+
+
+def build_hosts(n):
+    return "".join("%s,%s%s\n" % (r["mac"], r["ip"], "," + r["hostname"] if r["hostname"] else "")
+                   for r in n["reservations"])
+
+
+def dhcp_unit_state(bridge):
+    rc, out = sh(["systemctl", "is-active", dhcp_unit(bridge)])
+    lines = out.strip().splitlines()
+    st = lines[-1].strip() if lines and not lines[-1].startswith("(") else ("active" if rc == 0 else "inactive")
+    for _ in range(10):  # a restart: wait until it settled
+        if st not in ("activating", "deactivating", "reloading"):
+            break
+        time.sleep(0.5)
+        rc, out = sh(["systemctl", "is-active", dhcp_unit(bridge)])
+        st = out.strip().splitlines()[-1].strip() if out.strip() else "inactive"
+    return st
+
+
+def dhcp_journal(bridge, n=8):
+    rc, out = sh(["journalctl", "-u", dhcp_unit(bridge), "-n", str(n), "--no-pager", "-o", "cat"])
+    return out.strip() if rc == 0 else ""
+
+
+def dnsmasq_present():
+    return sh(["dnsmasq", "--version"])[0] == 0
+
+
+DNSMASQ_MISSING = ("dnsmasq is not installed - click Install dnsmasq on the Network tab "
+                   "(or run: apt install dnsmasq && systemctl disable --now dnsmasq)")
+
+
+def dhcp_port_users():
+    """Who listens on UDP 67: [{"dev": bound interface or "", "addr", "proc"}]."""
+    rc, out = sh(["ss", "-Hlunp", "sport", "=", ":67"])
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.search(r"\s(\S+?)(?:%(\S+?))?:67\s", " " + line + " ")
+        if not m:
+            continue
+        p = re.search(r'users:\(\("([^"]+)"', line)
+        res.append({"addr": m.group(1), "dev": m.group(2) or "", "proc": p.group(1) if p else "?"})
+    return res
+
+
+def dhcp_port_conflicts(bridge):
+    """Messages for other DHCP servers on this host that would collide with ours on bridge."""
+    ours = dhcp_unit_state(bridge) == "active"
+    out = []
+    for u in dhcp_port_users():
+        if not u["dev"] and u["addr"] in ("0.0.0.0", "*"):
+            out.append("%s listens on UDP port 67 on all interfaces - stop it (systemctl disable --now %s) or bind it to "
+                       "one interface first" % (u["proc"], u["proc"]))
+        elif u["dev"] == bridge and not (ours and u["proc"] == "dnsmasq"):
+            out.append("%s already serves DHCP on %s - stop it first" % (u["proc"], bridge))
+    return out
+
+
+def _test_dhcp(cfg):
+    nets = [n for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
+    if not nets or DRY_RUN:
+        return None
+    if not dnsmasq_present():
+        return DNSMASQ_MISSING
+    d = tempfile.mkdtemp(prefix="pvegw-dhcp-")
+    try:
+        for n in nets:
+            hp, cp = os.path.join(d, "h"), os.path.join(d, "c")
+            atomic_write(hp, build_hosts(n), 0o600)
+            atomic_write(cp, build_dnsmasq(n, hp), 0o600)
+            rc, out = run(["dnsmasq", "--test", "-C", cp], check_only=True)
+            if rc != 0:
+                return "dnsmasq --test (%s): %s" % (n["bridge"], out[-300:])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
+def _dhcp_unit_file():
+    """Install / update the template unit (daemon-reload only when it changed)."""
+    p = host_path(DHCP_UNIT_PATH)
+    if _read(p) != dhcp_unit_text():
+        atomic_write(p, dhcp_unit_text(), 0o644)
+        run(["systemctl", "daemon-reload"])
+
+
+def apply_dhcp(new, old=None, user="system", what="config change"):
+    """Bring every bridge's DHCP instance to the config. Unchanged running instances are left alone; reservations
+    only -> reload (SIGHUP). Returns error or None."""
+    nb = {n["bridge"]: n for n in new.get("dhcp", {}).get("networks", [])}
+    ob = {n["bridge"]: n for n in ((old or {}).get("dhcp") or {}).get("networks", [])}
+    on = {b: n for b, n in nb.items() if n["enabled"]}
+    if DRY_RUN:
+        for b, n in on.items():
+            log("[dry-run] would write %s:\n%s" % (dhcp_conf_path(b), build_dnsmasq(n).rstrip()))
+        return None
+    errs = []
+    if on:
+        if not dnsmasq_present():
+            return DNSMASQ_MISSING
+        _dhcp_unit_file()
+        os.makedirs(host_path(DHCP_LEASE_DIR), mode=0o755, exist_ok=True)
+    gone = [b for b in set(ob) | set(nb) if b not in on]
+    if old is None:  # startup: also stop instances whose bridge was removed from the config while we were down
+        d = os.path.join(CONF_DIR, "dhcp")
+        gone += [f[:-5] for f in (os.listdir(d) if os.path.isdir(d) else []) if f.endswith(".conf") and f[:-5] not in on]
+    for b in sorted(set(gone)):
+        if os.path.exists(dhcp_conf_path(b)) or dhcp_unit_state(b) in ("active", "failed"):
+            run(["systemctl", "disable", "--now", dhcp_unit(b)])
+            for p in (dhcp_conf_path(b), dhcp_hosts_path(b)):
+                if os.path.exists(p):
+                    os.remove(p)
+            log("%s: stopped DHCP on %s (%s); its lease file is kept" % (user, b, what))
+    for b, n in sorted(on.items()):
+        conf, hosts = build_dnsmasq(n), build_hosts(n)
+        cur_conf, cur_hosts = _read(dhcp_conf_path(b)), _read(dhcp_hosts_path(b))
+        state = dhcp_unit_state(b)
+        if conf == cur_conf and hosts == cur_hosts and state == "active":
+            continue
+        atomic_write(dhcp_hosts_path(b), hosts, 0o644, 0o700)
+        atomic_write(dhcp_conf_path(b), conf, 0o644, 0o700)
+        if conf == cur_conf and state == "active":
+            rc, out = run(["systemctl", "reload", dhcp_unit(b)])
+            action = "reloaded reservations"
+        else:
+            rc, out = run(["systemctl", "restart", dhcp_unit(b)])
+            action = "started" if state != "active" else "restarted"
+            if rc == 0:
+                run(["systemctl", "enable", dhcp_unit(b)])
+        state = dhcp_unit_state(b) if rc == 0 else "failed"
+        if state != "active":
+            j = dhcp_journal(b)
+            why = out.strip()[-200:] or state
+            errs.append("DHCP on %s did not start (%s): %s" % (b, why, j.splitlines()[-1]) if j else
+                        "DHCP on %s did not start (%s)" % (b, why))
+            continue
+        log("%s: DHCP on %s %s (%s)" % (user, b, action, what))
+    return "; ".join(errs) or None
+
+
+def dhcp_leases(n):
+    """Current lease file of a bridge: [{ip, mac, hostname, expires, state}]."""
+    res, now = [], time.time()
+    for line in (_read(host_path(dhcp_lease_path(n["bridge"]))) or "").splitlines():
+        f = line.split()
+        if len(f) < 4 or not f[0].isdigit() or not MAC_RE.match(f[1].lower()):
+            continue
+        exp = int(f[0])
+        res.append({"ip": f[2], "mac": f[1].lower(), "hostname": "" if f[3] == "*" else f[3], "expires": exp,
+                    "state": "active" if exp == 0 or exp > now else "expired"})
+    return res
+
+
+def dhcp_seen(n, leases):
+    """Leases seen before that are gone now (expired / released), kept for DHCP_SEEN_DAYS so they can still be
+    turned into reservations. -> [{ip, mac, hostname, last, state: "expired"}]"""
+    p = os.path.join(CONF_DIR, "dhcp", n["bridge"] + ".seen.json")
+    try:
+        with open(p) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    now, before = int(time.time()), json.dumps(seen, sort_keys=True)
+    for l in leases:
+        if l["state"] == "active":
+            seen[l["mac"]] = {"ip": l["ip"], "hostname": l["hostname"], "last": now}
+    seen = dict(sorted(((m, x) for m, x in seen.items() if now - x.get("last", 0) < DHCP_SEEN_DAYS * 86400),
+                       key=lambda kv: -kv[1]["last"])[:500])
+    if json.dumps(seen, sort_keys=True) != before:
+        try:
+            atomic_write(p, json.dumps(seen), 0o600, 0o700)
+        except OSError:
+            pass
+    active = {l["mac"] for l in leases if l["state"] == "active"}
+    return [dict(x, mac=m, state="expired") for m, x in seen.items() if m not in active]
+
+
+def dhcp_release(n, ip, mac):
+    """End a lease on the server. The client keeps using the address until it renews - this only frees it here."""
+    if not any(l["ip"] == ip and l["mac"] == mac for l in dhcp_leases(n)):
+        raise ApiError("no lease for %s (%s) on %s" % (ip, mac, n["bridge"]), 404)
+    rc, out = run(["dhcp_release", n["bridge"], ip, mac])
+    if rc == 127:  # no dnsmasq-utils: stop, drop the line, start
+        run(["systemctl", "stop", dhcp_unit(n["bridge"])])
+        p = host_path(dhcp_lease_path(n["bridge"]))
+        keep = [l for l in (_read(p) or "").splitlines(True) if not (len(l.split()) > 2 and l.split()[1].lower() == mac
+                                                                      and l.split()[2] == ip)]
+        atomic_write(p, "".join(keep), 0o644)
+        rc, out = run(["systemctl", "start", dhcp_unit(n["bridge"])])
+    if rc != 0:
+        raise ApiError("cannot release the lease: %s" % out[-200:], 500)
+
+
+def _dhcp_discover(xid, mac):
+    pkt = struct.pack("!BBBBIHH4s4s4s4s16s64s128s", 1, 1, 6, 0, xid, 0, 0x8000, b"\0" * 4, b"\0" * 4, b"\0" * 4,
+                      b"\0" * 4, mac + b"\0" * 10, b"\0" * 64, b"\0" * 128)
+    return pkt + b"\x63\x82\x53\x63" + b"\x35\x01\x01" + b"\x37\x03\x01\x03\x06" + b"\xff"
+
+
+def _dhcp_options(data):
+    opts, i = {}, 240
+    while i < len(data):
+        code = data[i]
+        if code == 255:
+            break
+        if code == 0:
+            i += 1
+            continue
+        ln = data[i + 1] if i + 1 < len(data) else 0
+        opts[code] = data[i + 2:i + 2 + ln]
+        i += 2 + ln
+    return opts
+
+
+def dhcp_probe(bridge, timeout=3.0):
+    """Send one DHCPDISCOVER on bridge (random MAC) and collect the offers: shows every DHCP server on that network,
+    ours included. Run only when the admin asks for it. -> [{"server", "offer"}]"""
+    if MOCK:
+        return MOCK.dhcp_probe(bridge)
+    xid, mac = random.getrandbits(32), bytes([0x02] + [random.getrandbits(8) for _ in range(5)])
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.setsockopt(socket.SOL_SOCKET, 25, bridge.encode() + b"\0")  # SO_BINDTODEVICE
+        s.bind(("0.0.0.0", 68))
+        s.sendto(_dhcp_discover(xid, mac), ("255.255.255.255", 67))
+        found, end = {}, time.time() + timeout
+        while time.time() < end:
+            s.settimeout(max(0.05, end - time.time()))
+            try:
+                data, addr = s.recvfrom(4096)
+            except socket.timeout:
+                break
+            if len(data) < 240 or data[0] != 2 or struct.unpack("!I", data[4:8])[0] != xid:
+                continue
+            opts = _dhcp_options(data)
+            sid = socket.inet_ntoa(opts[54]) if len(opts.get(54, b"")) == 4 else addr[0]
+            found[sid] = {"server": sid, "offer": socket.inet_ntoa(data[16:20])}
+        return list(found.values())
+    except OSError as e:
+        raise ApiError("cannot probe on %s: %s (port 68 in use by a DHCP client on this host?)" % (bridge, e), 500)
+    finally:
+        s.close()
+
+
+def dhcp_status(cfg):
+    """GET /api/dhcp: per network its instance state, leases (with guests mapped by MAC) and seen-before leases."""
+    nics = {x["mac"]: x for x in guest_nics()}
+    out = {}
+    for n in cfg["dhcp"]["networks"]:
+        leases = dhcp_leases(n)
+        st = dhcp_unit_state(n["bridge"]) if n["enabled"] else "off"
+        items = leases + dhcp_seen(n, leases)
+        for x in items:
+            g = nics.get(x["mac"])
+            if g:
+                x["guest"] = {"vmid": g["vmid"], "name": g["name"], "nic": g["nic"], "bridge": g["bridge"]}
+        size = sum(int(ipaddress.IPv4Address(b)) - int(ipaddress.IPv4Address(a)) + 1 for a, b in dhcp_ranges(n))
+        used = sum(1 for l in leases if l["state"] == "active" and any(
+            ipaddress.IPv4Address(a) <= ipaddress.IPv4Address(l["ip"]) <= ipaddress.IPv4Address(b) for a, b in dhcp_ranges(n)))
+        out[n["id"]] = {"state": st, "leases": items, "pool": size, "used": used,
+                        "journal": dhcp_journal(n["bridge"]) if st not in ("active", "off") else ""}
+    return out
+
+
+def dhcp_checks(add, cfg):
+    nets = [n for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
+    if not nets:
+        return
+    if not dnsmasq_present():
+        add("native DHCP: dnsmasq", "fail", DNSMASQ_MISSING)
+        return
+    stat = dhcp_status(cfg)
+    for n in nets:
+        name, s = "DHCP on %s" % n["bridge"], stat[n["id"]]
+        if s["state"] != "active":
+            add(name, "fail", "the instance is %s - see Debug > DHCP %s; journal: %s" % (
+                s["state"], n["bridge"], (s["journal"].splitlines() or ["(empty)"])[-1]))
+        elif not any(ipaddress.IPv4Address(x["ip"]) in ipaddress.IPv4Network(n["subnet"]) for x in bridge_networks(n["bridge"])):
+            add(name, "fail", "%s no longer has an address in %s - guests get a gateway that does not answer" % (n["bridge"], n["subnet"]))
+        else:
+            full = s["used"] >= s["pool"] * 0.9
+            add(name, "warn" if full else "ok", (
+                "%s-%s, %d of %d addresses leased, %d reservation(s) - the pool is almost full, make the range larger" if full
+                else "%s-%s, %d of %d addresses leased, %d reservation(s)") % (
+                n["start"], n["end"], s["used"], s["pool"], len(n["reservations"])))
+        for msg in dhcp_port_conflicts(n["bridge"]):
+            add(name + ": other DHCP server", "fail", msg)
+        if not n["dns"]:
+            add(name + ": DNS", "warn", "no DNS server for clients - edit the network and add one")
+
+
+# DHCP import / export. Files from other DHCP servers (CSV, JSON, XML, dnsmasq leases / dhcp-host lines) become
+# reservations: always previewed first, applied only for the rows the admin selected, after a safety backup.
+
+DHCP_IMPORT_MAX = 2 * 1048576
+DHCP_IMPORT_ROWS = 5000
+IMPORT_FORMATS = ("auto", "csv", "json", "xml", "dnsmasq")
+# column / key names other tools use -> ours
+IMPORT_KEYS = {
+    "ip": "ip", "ipaddress": "ip", "ip_address": "ip", "address": "ip", "ipaddr": "ip", "fixedaddress": "ip",
+    "fixed_address": "ip", "yiaddr": "ip", "ipv4": "ip", "ipv4address": "ip",
+    "mac": "mac", "macaddress": "mac", "mac_address": "mac", "hwaddress": "mac", "hwaddr": "mac", "hardware": "mac",
+    "hardwareaddress": "mac", "chaddr": "mac", "ethernet": "mac",
+    "hostname": "hostname", "host": "hostname", "host_name": "hostname", "clienthostname": "hostname", "dnsname": "hostname",
+    "name": "name", "description": "name", "comment": "name", "desc": "name", "label": "name",
+    "vmid": "vmid", "vm": "vmid",
+    "state": "state", "status": "state", "leasestate": "state",
+    "type": "kind", "kind": "kind", "leasetype": "kind",
+    "expires": "expires", "expiry": "expires", "end": "expires", "leaseexpires": "expires",
+}
+STATIC_WORDS = ("reservation", "reserved", "static", "fixed", "manual")
+INACTIVE_WORDS = ("expired", "released", "declined", "free", "abandoned", "backup", "inactive")
+
+
+def _imp_key(k):
+    return IMPORT_KEYS.get(re.sub(r"[^a-z0-9]", "", str(k).lower()), "")
+
+
+def _imp_row(d):
+    """Any dict -> {ip, mac, hostname, name, vmid, state, kind} with our keys (unknown keys dropped)."""
+    out = {}
+    for k, v in d.items():
+        key = _imp_key(k)
+        if key and v not in (None, "") and key not in out:
+            out[key] = str(v).strip() if not isinstance(v, (dict, list)) else ""
+    return out
+
+
+XML_TOKEN = re.compile(r"<!--.*?-->|<!\[CDATA\[(.*?)\]\]>|<\?xml[^>]*\?>|<(/?)([A-Za-z_][\w.:-]*)"
+                       r"((?:\s+[\w.:-]+\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'))*)\s*(/?)>|([^<]+)", re.S)
+XML_ATTR = re.compile(r"([\w.:-]+)\s*=\s*(?:\"([^\"<]*)\"|'([^'<]*)')")
+XML_ENT = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
+
+
+def _xml_text(t):
+    def ent(m):
+        k = m.group(1)
+        if k.startswith("#"):
+            try:
+                return chr(int(k[2:], 16) if k[1:2] in "xX" else int(k[1:]))
+            except (ValueError, OverflowError):
+                raise ApiError("invalid character reference &%s;" % k)
+        if k not in XML_ENT:
+            raise ApiError("XML entity &%s; is refused (only the 5 built-in entities are allowed)" % k[:30])
+        return XML_ENT[k]
+    return re.sub(r"&([#\w]{1,10});", ent, t)
+
+
+def safe_xml(text):
+    """Parse untrusted XML with a small parser of our own (no expat needed): elements, attributes, text, CDATA and
+    comments only. DOCTYPE, entity declarations and processing instructions are refused, so nothing external is ever
+    loaded or expanded. Size, element and depth limits. -> ElementTree root element"""
+    if re.search(r"<!DOCTYPE|<!ENTITY|<\?(?!xml[\s?])", text, re.I):
+        raise ApiError("XML with a DOCTYPE, entities or processing instructions is refused - export it without them")
+    root, stack, count, pos = None, [], 0, 0
+    while pos < len(text):
+        m = XML_TOKEN.match(text, pos)
+        if not m:
+            raise ApiError("invalid XML near character %d" % pos)
+        pos = m.end()
+        cdata, close, tag, attrs, selfclose, chars = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+        if tag:
+            if close:
+                if not stack or stack[-1].tag != tag:
+                    raise ApiError("invalid XML: unexpected </%s>" % tag[:40])
+                stack.pop()
+                continue
+            count += 1
+            if count > 100000 or len(stack) > 64:
+                raise ApiError("XML file is too large or too deeply nested")
+            el = ET.Element(tag, {a.group(1): _xml_text(a.group(2) if a.group(2) is not None else a.group(3))
+                                  for a in XML_ATTR.finditer(attrs or "")})
+            if stack:
+                stack[-1].append(el)
+            elif root is None:
+                root = el
+            else:
+                raise ApiError("invalid XML: more than one root element")
+            if not selfclose:
+                stack.append(el)
+        elif chars is not None or cdata is not None:
+            t = cdata if cdata is not None else _xml_text(chars)
+            if stack:
+                stack[-1].text = (stack[-1].text or "") + t
+            elif t.strip():
+                raise ApiError("invalid XML: text outside the root element")
+    if root is None or stack:
+        raise ApiError("invalid XML: %s" % ("no element" if root is None else "<%s> is not closed" % stack[-1].tag[:40]))
+    return root
+
+
+def _xml_rows(root):
+    """Elements that carry an IP and a MAC - as attributes, child elements or <variable name="..."> children
+    (Kerio Control's config format)."""
+    rows = []
+    for el in root.iter():
+        d = {k: v for k, v in el.attrib.items()}
+        for c in list(el):
+            tag = c.tag.split("}")[-1]
+            if tag.lower() in ("variable", "var", "field", "property") and c.get("name"):
+                d.setdefault(c.get("name"), (c.text or "").strip())
+            elif len(c) == 0:
+                d.setdefault(tag, (c.text or "").strip())
+        r = _imp_row(d)
+        if r.get("mac") and r.get("ip"):
+            rows.append(r)
+        if len(rows) > DHCP_IMPORT_ROWS:
+            break
+    return rows
+
+
+def _dnsmasq_rows(text):
+    rows = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        f = line.split()
+        if len(f) >= 4 and f[0].isdigit() and MAC_RE.match(f[1].lower()):  # lease file: expiry mac ip host clientid
+            exp = int(f[0])
+            rows.append({"ip": f[2], "mac": f[1], "hostname": "" if f[3] == "*" else f[3], "kind": "lease",
+                         "state": "active" if exp == 0 or exp > time.time() else "expired"})
+            continue
+        if line.startswith("dhcp-host="):
+            line = line[len("dhcp-host="):]
+        parts = [p.strip() for p in line.split(",")]
+        mac = next((p for p in parts if MAC_RE.match(p.lower().replace("-", ":"))), "")
+        ip = next((p for p in parts if IPV4_RE.match(p)), "")
+        host = next((p for p in parts if p not in (mac, ip) and DHCP_HOST_RE.match(p.lower()) and not p.startswith(("set:", "tag:"))
+                     and not re.match(r"^(?:\d+[mhd]?|infinite)$", p)), "")
+        if mac or ip:
+            rows.append({"ip": ip, "mac": mac, "hostname": host, "kind": "reservation"})
+    return rows
+
+
+def import_parse(text, fmt="auto"):
+    """-> (detected format, [raw rows])"""
+    t = text.lstrip("﻿").strip()
+    if fmt == "auto":
+        fmt = "xml" if t.startswith("<") else "json" if t[:1] in "[{" else \
+            "dnsmasq" if re.search(r"^(?:\d{9,}\s+[0-9a-fA-F:]{17}\s|dhcp-host=)", t, re.M) else "csv"
+    if fmt == "json":
+        try:
+            data = json.loads(t)
+        except ValueError as e:
+            raise ApiError("invalid JSON: %s" % e)
+        if isinstance(data, dict):  # our own export, or {"leases": [...]} / {"reservations": [...]}
+            items = []
+            for k, v in data.items():
+                if isinstance(v, list):
+                    kind = "lease" if "lease" in k.lower() else "reservation" if re.search(r"reserv|static|host", k, re.I) else ""
+                    items += [dict(x, **({"kind": kind} if kind and "kind" not in x and "type" not in x else {}))
+                              for x in v if isinstance(x, dict)]
+            data = items
+        if not isinstance(data, list):
+            raise ApiError("JSON must be a list of entries (or an object with lists)")
+        rows = [_imp_row(x) for x in data if isinstance(x, dict)]
+    elif fmt == "xml":
+        rows = _xml_rows(safe_xml(t))
+    elif fmt == "dnsmasq":
+        rows = _dnsmasq_rows(t)
+    elif fmt == "csv":
+        lines = t.splitlines()
+        try:
+            dialect = csv.Sniffer().sniff("\n".join(lines[:20]), delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        reader = list(csv.reader(lines, dialect))
+        if not reader:
+            return fmt, []
+        head = [_imp_key(h) for h in reader[0]]
+        if "ip" in head and "mac" in head:
+            rows = [_imp_row(dict(zip(reader[0], r))) for r in reader[1:] if any(c.strip() for c in r)]
+        else:  # no header: guess the columns from the values
+            rows = _dnsmasq_rows("\n".join(",".join(r) for r in reader))
+    else:
+        raise ApiError("format must be one of: %s" % ", ".join(IMPORT_FORMATS))
+    if len(rows) > DHCP_IMPORT_ROWS:
+        raise ApiError("too many entries (max %d)" % DHCP_IMPORT_ROWS)
+    return fmt, rows
+
+
+def _imp_hostname(h):
+    h = re.sub(r"[^a-z0-9-]", "-", (h or "").lower().split(".")[0]).strip("-")[:63].strip("-")
+    return h if DHCP_HOST_RE.match(h) else ""
+
+
+def import_preview(n, text, fmt="auto", only_active=True, keep_existing=True, reserve_all=False):
+    """Classify every row: add / update / unchanged / conflict / skip, with the reason. Nothing is changed."""
+    fmt, raw = import_parse(text, fmt)
+    subnet = ipaddress.IPv4Network(n["subnet"])
+    own = {x["ip"]: "%%s is the address of %s" % n["bridge"] for x in bridge_networks(n["bridge"])}
+    if n["gateway"]:
+        own[n["gateway"]] = "%s is the gateway"
+    by_mac = {r["mac"]: r for r in n["reservations"]}
+    by_ip = {r["ip"]: r for r in n["reservations"]}
+    nics = {x["mac"]: x for x in guest_nics()}
+    seen_ip, seen_mac, rows = {}, {}, []
+    for i, r in enumerate(raw):
+        row = {"n": i + 1, "ip": r.get("ip", ""), "mac": r.get("mac", "").lower().replace("-", ":"),
+               "hostname": _imp_hostname(r.get("hostname") or r.get("name")), "name": "", "vmid": None, "nic": "",
+               "state": (r.get("state") or "").lower(), "kind": (r.get("kind") or "").lower(), "action": "add", "reason": ""}
+        nm = re.sub(r"[^A-Za-z0-9 _.:/@+-]", "", r.get("name") or (r.get("hostname") or ""))[:40].strip()
+        row["name"] = nm if nm != row["hostname"] else ""
+        g = nics.get(row["mac"])
+        if g:
+            row.update(vmid=g["vmid"], nic=g["nic"], name=row["name"] or (g["name"] if g["name"] != row["hostname"] else ""),
+                       guest="%s (%s, %s)" % (g["name"], g["vmid"], g["nic"]))
+            if g["bridge"] != n["bridge"]:
+                row["note"] = "the guest's NIC is on %s, not %s" % (g["bridge"], n["bridge"])
+        if r.get("vmid") and not row["vmid"] and str(r["vmid"]).isdigit():
+            row["vmid"] = int(r["vmid"])
+
+        def mark(action, reason):
+            row["action"], row["reason"] = action, reason
+        dynamic = row["kind"] in ("lease", "dynamic") or (row["kind"] and not any(w in row["kind"] for w in STATIC_WORDS))
+        try:
+            ip = ipaddress.IPv4Address(row["ip"])
+        except ValueError:
+            ip = None
+        if only_active and any(w in row["state"] for w in INACTIVE_WORDS):
+            mark("skip", "state %s (only active entries)" % row["state"])
+        elif dynamic and not reserve_all:
+            mark("skip", "a dynamic lease - tick \"Turn leases into reservations\" to import it")
+        elif not MAC_RE.match(row["mac"]) or int(row["mac"][:2], 16) & 1:
+            mark("conflict", "invalid MAC address %s" % (row["mac"] or "(empty)"))
+        elif ip is None:
+            mark("conflict", "invalid IP address %s" % (row["ip"] or "(empty)"))
+        elif ip not in subnet:
+            mark("conflict", "%s is outside %s" % (ip, subnet))
+        elif ip in (subnet.network_address, subnet.broadcast_address):
+            mark("conflict", "%s is the network or broadcast address" % ip)
+        elif str(ip) in own:
+            mark("conflict", own[str(ip)] % ip)
+        elif str(ip) in seen_ip:
+            mark("conflict", "IP %s is also in row %d" % (ip, seen_ip[str(ip)]))
+        elif row["mac"] in seen_mac:
+            mark("conflict", "MAC %s is also in row %d" % (row["mac"], seen_mac[row["mac"]]))
+        else:
+            cur, other = by_mac.get(row["mac"]), by_ip.get(str(ip))
+            if cur and cur["ip"] == str(ip) and (not row["hostname"] or row["hostname"] == cur["hostname"]):
+                mark("unchanged", "already reserved")
+            elif other and other["mac"] != row["mac"]:
+                mark("conflict", "%s is reserved for %s" % (ip, other["name"] or other["hostname"] or other["mac"]))
+            elif cur and keep_existing:
+                mark("skip", "this MAC already has a reservation (%s) - untick \"Keep existing reservations\" to replace it"
+                     % cur["ip"])
+            elif cur:
+                mark("update", "replaces %s (%s)" % (cur["ip"], cur["hostname"]) if cur["hostname"] else "replaces %s" % cur["ip"])
+            if row["action"] in ("add", "update") and row["hostname"]:
+                dup = next((x for x in n["reservations"] if x["hostname"] == row["hostname"] and x["mac"] != row["mac"]), None)
+                if dup:
+                    row["hostname"] = ""
+                    row["note2"] = "hostname already used by %s - imported without it" % dup["ip"]
+            seen_ip[str(ip)], seen_mac[row["mac"]] = row["n"], row["n"]
+        row["selected"] = row["action"] in ("add", "update")
+        rows.append(row)
+    counts = {}
+    for r in rows:
+        counts[r["action"]] = counts.get(r["action"], 0) + 1
+    return {"format": fmt, "rows": rows, "counts": counts}
+
+
+def import_apply(n, preview, selected):
+    """New reservation list from the selected add/update rows -> (reservations, added, updated)."""
+    res = [dict(r) for r in n["reservations"]]
+    added = updated = 0
+    for row in preview["rows"]:
+        if row["n"] not in selected or row["action"] not in ("add", "update"):
+            continue
+        data = {k: row[k] for k in ("mac", "ip", "hostname", "name", "vmid", "nic")}
+        cur = next((i for i, r in enumerate(res) if r["mac"] == row["mac"]), None)
+        rid = res[cur]["id"] if cur is not None else None
+        others = [r for r in res if r["mac"] != row["mac"]]
+        try:
+            r = validate_dhcp_res(data, n, others, rid)
+        except ApiError as e:
+            raise ApiError("row %d (%s): %s - nothing was imported" % (row["n"], row["ip"], e))
+        if cur is None:
+            res.append(r)
+            added += 1
+        else:
+            res[cur] = r
+            updated += 1
+    return res, added, updated
+
+
+def dhcp_export(n, fmt, with_leases=False):
+    """-> (filename, content type, text)"""
+    rows = [dict(r, type="reservation", state="", expires="") for r in n["reservations"]]
+    if with_leases:
+        res_macs = {r["mac"] for r in n["reservations"]}
+        rows += [{"ip": l["ip"], "mac": l["mac"], "hostname": l["hostname"], "name": "", "vmid": "", "nic": "",
+                  "type": "lease", "state": l["state"], "expires": l["expires"]} for l in dhcp_leases(n) if l["mac"] not in res_macs]
+    base = "pve-gateway-dhcp-%s-%s" % (n["bridge"], time.strftime("%Y%m%d"))
+    cols = ("ip", "mac", "hostname", "name", "vmid", "nic", "type", "state", "expires")
+    if fmt == "json":
+        return base + ".json", "application/json; charset=utf-8", json.dumps({"bridge": n["bridge"], "subnet": n["subnet"], "range": [n["start"], n["end"]],
+                                                               "reservations": [{k: r.get(k) for k in cols if k not in ("type", "state", "expires")}
+                                                                                for r in rows if r["type"] == "reservation"],
+                                                               "leases": [{k: r.get(k) for k in ("ip", "mac", "hostname", "state", "expires")}
+                                                                          for r in rows if r["type"] == "lease"]}, indent=2) + "\n"
+    if fmt == "dnsmasq":
+        out = ["# DHCP reservations of %s (%s) - pve-gateway %s" % (n["bridge"], n["subnet"], VERSION)]
+        out += ["dhcp-host=%s,%s%s" % (r["mac"], r["ip"], "," + r["hostname"] if r["hostname"] else "") for r in rows
+                if r["type"] == "reservation"]
+        out += ["# lease: %s %s %s (%s)" % (r["mac"], r["ip"], r["hostname"] or "*", r["state"]) for r in rows if r["type"] == "lease"]
+        return base + ".conf", "text/plain; charset=utf-8", "\n".join(out) + "\n"
+    if fmt != "csv":
+        raise ApiError("format must be csv, json or dnsmasq")
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(cols)
+    for r in rows:
+        w.writerow(["" if r.get(k) is None else r.get(k) for k in cols])
+    return base + ".csv", "text/csv; charset=utf-8", buf.getvalue()
+
+
+# --------------------------------------------------------------------------- bridge ips
+# Extra IPv4 addresses on existing bridges (a second guest network on vmbr1, another public IP on vmbr0). At runtime
+# only that one address is added or removed (`ip addr add|del`), followed by a gratuitous ARP. To survive a reboot or
+# an `ifreload -a` it is also written to /etc/network/interfaces.d/pve-gateway (ifupdown2 merges an `iface vmbrN`
+# stanza there with the main file); /etc/network/interfaces itself is never touched and networking is never
+# restarted. pve-gateway also re-adds missing addresses at start and from the watchdog.
+
+BRIDGE_IPS_FILE = "/etc/network/interfaces.d/pve-gateway"
+BRIDGE_IPS_MARK = "# Generated by pve-gateway - extra bridge addresses (Network tab); changes here are overwritten."
+
+
+def validate_bridge_ip(data, others, cfg, bid=None, checks=True, old=None):
+    """An extra address on a bridge. checks=False (loading the config) only normalises; old: the entry being edited."""
+    if not isinstance(data, dict):
+        raise ApiError("bridge address must be an object")
+    b = {"id": bid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", b["id"]):
+        raise ApiError("invalid id")
+    b["bridge"] = str(data.get("bridge", "") or "").strip()
+    if not IFACE_RE.match(b["bridge"]):
+        raise ApiError("choose the bridge, e.g. vmbr1")
+    try:
+        itf = ipaddress.IPv4Interface(str(data.get("cidr", "")).strip())
+    except ValueError:
+        raise ApiError("address must look like 10.10.20.1/24 (address/prefix length)")
+    if "/" not in str(data.get("cidr", "")):
+        raise ApiError("give the prefix length too, e.g. 10.10.20.1/24")
+    if itf.ip.is_loopback or itf.ip.is_multicast or itf.ip.is_unspecified or itf.network.prefixlen == 0:
+        raise ApiError("%s is not usable as a host address" % itf)
+    if itf.network.prefixlen < 31 and itf.ip in (itf.network.network_address, itf.network.broadcast_address):
+        raise ApiError("%s is the network or broadcast address of %s" % (itf.ip, itf.network))
+    b["cidr"] = str(itf)
+    b["label"] = str(data.get("label", "") or "").strip()
+    if not NAME_RE.match(b["label"]):
+        raise ApiError("name: max 40 chars, letters/digits/space/_.:/@+- only")
+    b["comment"] = " ".join(str(data.get("comment", "") or "").split())[:120]
+    b["enabled"] = bool(data.get("enabled", True))
+    if not checks:
+        return b
+    if b["bridge"] not in list_ifaces():
+        raise ApiError("interface %s does not exist on this host" % b["bridge"])
+    mine = old and old["bridge"] == b["bridge"] and old["cidr"] == b["cidr"]
+    for o in others:
+        if o["cidr"].split("/")[0] == str(itf.ip):
+            raise ApiError("%s is already added (on %s)" % (itf.ip, o["bridge"]))
+    for x in host_networks():
+        if x["ip"] == str(itf.ip) and not mine and not any(o["cidr"] == x["cidr"] for o in others):
+            raise ApiError("%s is already an address of %s" % (itf.ip, x["iface"]))
+        if x["iface"] != b["bridge"] and not x["iface"].startswith("wg") and ipaddress.IPv4Network(x["network"]).overlaps(itf.network):
+            raise ApiError("%s overlaps %s on %s - use another network (two interfaces with one network break routing)"
+                           % (itf.network, x["cidr"], x["iface"]))
+    if b["enabled"] and not mine and not data.get("force"):
+        mac = arp_probe(b["bridge"], str(itf.ip))
+        if mac:
+            raise ApiError("%s is already used by %s on %s - tick \"Add even if another device answers\" only if that "
+                           "device is gone" % (itf.ip, mac, b["bridge"]))
+    return b
+
+
+def bridge_ip_users(cfg, ip):
+    """What depends on this address -> [reason] (it must not be removed or changed while they do)."""
+    out = []
+    for n in cfg.get("dhcp", {}).get("networks", []):
+        if n["gateway"] == ip:
+            out.append("it is the gateway of DHCP on %s - change that first" % n["bridge"])
+    for n in cfg.get("nat", []):
+        if n["mode"] == "snat" and n["snat_ip"] == ip:
+            out.append("outbound NAT %s uses it as SNAT address - change that first" % (n["name"] or n["source"]))
+    return out
+
+
+def runtime_addrs(bridge):
+    rc, out = sh(["ip", "-4", "-br", "addr", "show", "dev", bridge])
+    return [c for line in out.splitlines() if rc == 0 and line.split()[:1] == [bridge] for c in line.split()[2:]]
+
+
+def ifupdown2_present():
+    rc, out = sh(["dpkg-query", "-W", "-f=${Version}", "ifupdown2"])
+    return rc == 0 and bool(out.strip())
+
+
+def bridge_ips_file_text(cfg):
+    by = {}
+    for b in cfg.get("bridge_ips", []):
+        if b["enabled"]:
+            by.setdefault(b["bridge"], []).append(b)
+    if not by:
+        return None
+    out = [BRIDGE_IPS_MARK, "# ifupdown2 merges these stanzas with the ones in /etc/network/interfaces.", ""]
+    for br in sorted(by):
+        out.append("iface %s" % br)
+        out += ["    address %s%s" % (b["cidr"], "  # " + b["label"] if b["label"] else "") for b in by[br]]
+        out.append("")
+    return "\n".join(out)
+
+
+def bridge_ips_persist():
+    """(writes the file?, why not)"""
+    if not ifupdown2_present():
+        return False, "ifupdown2 is not installed - pve-gateway re-adds the addresses when it starts"
+    if not interfaces_sourced():
+        return False, ("/etc/network/interfaces does not include interfaces.d - add this line at the end: "
+                       "source /etc/network/interfaces.d/*")
+    return True, ""
+
+
+def _arp_frame(src_mac, src_ip, dst_ip):
+    return (b"\xff" * 6 + src_mac + b"\x08\x06" +
+            struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 1, src_mac, socket.inet_aton(src_ip), b"\0" * 6,
+                        socket.inet_aton(dst_ip)))
+
+
+def _iface_mac(dev):
+    raw = (_read("/sys/class/net/%s/address" % dev) or "").strip()
+    return bytes(int(x, 16) for x in raw.split(":")) if MAC_RE.match(raw) else None
+
+
+def send_garp(bridge, ip):
+    """Gratuitous ARP: neighbours (the router, guests) learn the new address at once instead of after a timeout."""
+    if MOCK:
+        return MOCK.garp(bridge, ip)
+    mac = _iface_mac(bridge)
+    if not mac or not hasattr(socket, "AF_PACKET") or DRY_RUN:
+        return
+    try:
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+        try:
+            s.bind((bridge, 0))
+            for _ in range(2):
+                s.send(_arp_frame(mac, ip, ip))
+        finally:
+            s.close()
+    except OSError as e:
+        log("gratuitous ARP for %s on %s failed: %s" % (ip, bridge, e), "debug")
+
+
+def arp_probe(bridge, ip, timeout=1.5):
+    """Does another device answer ARP for ip on bridge? (duplicate address detection: sender 0.0.0.0) -> MAC or None"""
+    if MOCK:
+        return MOCK.arp_probe(bridge, ip)
+    mac = _iface_mac(bridge)
+    if not mac or not hasattr(socket, "AF_PACKET"):
+        return None
+    try:
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+    except OSError as e:
+        log("ARP probe on %s not possible: %s" % (bridge, e), "debug")
+        return None
+    try:
+        s.bind((bridge, 0x0806))
+        s.send(_arp_frame(mac, "0.0.0.0", ip))
+        end = time.time() + timeout
+        while time.time() < end:
+            s.settimeout(max(0.05, end - time.time()))
+            try:
+                data = s.recv(128)
+            except socket.timeout:
+                break
+            if len(data) < 42 or data[12:14] != b"\x08\x06":
+                continue
+            sender_mac, sender_ip = data[22:28], socket.inet_ntoa(data[28:32])
+            if sender_ip == ip and sender_mac != mac:
+                return ":".join("%02x" % x for x in sender_mac)
+    except OSError as e:
+        log("ARP probe on %s failed: %s" % (bridge, e), "debug")
+    finally:
+        s.close()
+    return None
+
+
+def apply_bridge_ips(new, old=None, user="system", what="config change"):
+    """Remove our addresses that are gone, add the wanted ones (+ gratuitous ARP), then rewrite the interfaces.d file.
+    Addresses pve-gateway didn't add are never touched. Returns error or None."""
+    want = {(b["bridge"], b["cidr"]) for b in new.get("bridge_ips", []) if b["enabled"]}
+    had = {(b["bridge"], b["cidr"]) for b in ((old or {}).get("bridge_ips") or [])}
+    errs = []
+    for br, cidr in sorted(had - want):
+        if cidr in runtime_addrs(br):
+            rc, out = run(["ip", "-4", "addr", "del", cidr, "dev", br])
+            if rc != 0:
+                errs.append("cannot remove %s from %s: %s" % (cidr, br, out[-200:]))
+            else:
+                log("%s: removed %s from %s (%s)" % (user, cidr, br, what))
+    for br, cidr in sorted(want):
+        if cidr in runtime_addrs(br):
+            continue
+        rc, out = run(["ip", "-4", "addr", "add", cidr, "dev", br])
+        if rc != 0:
+            errs.append("cannot add %s to %s: %s" % (cidr, br, out[-200:]))
+            continue
+        send_garp(br, cidr.split("/")[0])
+        log("%s: added %s to %s (%s)" % (user, cidr, br, what))
+    NET_CACHE["t"] = 0
+    ok, _ = bridge_ips_persist()
+    path = host_path(BRIDGE_IPS_FILE)
+    text = bridge_ips_file_text(new)
+    if ok and not DRY_RUN and _read(path) != text:
+        cur = _read(path)
+        if cur is not None and not cur.startswith(BRIDGE_IPS_MARK):
+            errs.append("%s exists and was not written by pve-gateway - move it away first" % BRIDGE_IPS_FILE)
+        else:
+            try:
+                atomic_write(path, text, 0o644)
+            except OSError as e:
+                errs.append("cannot write %s: %s" % (BRIDGE_IPS_FILE, e))
+    return "; ".join(errs) or None
+
+
+def _verify_bridge_ips(cfg):
+    missing = [b["cidr"] + " on " + b["bridge"] for b in cfg.get("bridge_ips", [])
+               if b["enabled"] and b["cidr"] not in runtime_addrs(b["bridge"])]
+    return "not on the bridge after the apply: %s" % ", ".join(missing) if missing and not DRY_RUN else None
+
+
+def _bridge_ips_artifact(o, n):
+    want = {(b["bridge"], b["cidr"]) for b in n["bridge_ips"] if b["enabled"]}
+    had = {(b["bridge"], b["cidr"]) for b in o["bridge_ips"]}
+    cmds = ["ip -4 addr del %s dev %s" % (c, br) for br, c in sorted(had - want)]
+    cmds += ["ip -4 addr add %s dev %s   # if not there yet, then a gratuitous ARP" % (c, br) for br, c in sorted(want)]
+    ok, why = bridge_ips_persist()
+    return "\n".join(cmds) + "\n\n# %s\n%s" % (BRIDGE_IPS_FILE, (bridge_ips_file_text(n) or "(removed - no addresses)\n")
+                                                 if ok else "(not written: %s)\n" % why)
+
+
+def bridge_ips_repair():
+    """Watchdog: a network reload (ifreload -a, Proxmox's Apply Configuration) can drop our addresses - add them back."""
+    cfg = STATE["cfg"]
+    for b in cfg.get("bridge_ips", []):
+        if b["enabled"] and b["bridge"] in list_ifaces() and b["cidr"] not in runtime_addrs(b["bridge"]):
+            with LOCK:
+                rc, out = run(["ip", "-4", "addr", "add", b["cidr"], "dev", b["bridge"]])
+            if rc == 0:
+                send_garp(b["bridge"], b["cidr"].split("/")[0])
+                NET_CACHE["t"] = 0
+            log("%s was missing on %s (network reload?) - %s" % (b["cidr"], b["bridge"], "added it back" if rc == 0
+                                                               else "adding it back failed: " + out[-150:]), "warn")
+
+
+def bridge_ips_status(cfg):
+    ok, why = bridge_ips_persist()
+    q = {}
+    res = {}
+    for b in cfg.get("bridge_ips", []):
+        if ok and b["bridge"] not in q:
+            q[b["bridge"]] = sh(["ifquery", b["bridge"]])[1]
+        res[b["id"]] = {"runtime": b["cidr"] in runtime_addrs(b["bridge"]),
+                        "persistent": bool(ok and re.search(r"^\s*address\s+%s\s*(?:#.*)?$" % re.escape(b["cidr"]),
+                                                            q.get(b["bridge"], ""), re.M)),
+                        "users": bridge_ip_users(cfg, b["cidr"].split("/")[0])}
+    return res, {"file": BRIDGE_IPS_FILE, "writes": ok, "why": why}
+
+
+def bridge_ips_checks(add, cfg):
+    items = cfg.get("bridge_ips", [])
+    if not any(b["enabled"] for b in items):
+        return
+    st, persist = bridge_ips_status(cfg)
+    for b in items:
+        if not b["enabled"]:
+            continue
+        name, s = "bridge address %s on %s" % (b["cidr"], b["bridge"]), st[b["id"]]
+        if not s["runtime"]:
+            add(name, "fail", "missing on the bridge - the watchdog adds it back within 5 minutes; if it keeps "
+                "disappearing, check the bridge in Proxmox (System > Network)")
+        elif persist["writes"] and not s["persistent"]:
+            add(name, "warn", "active, but ifquery %s does not list it - ifupdown2 did not merge %s; pve-gateway still "
+                "adds it at every start" % (b["bridge"], BRIDGE_IPS_FILE))
+        elif not persist["writes"]:
+            add(name, "info", "active; %s" % persist["why"])
+        else:
+            add(name, "ok", "active and in %s" % BRIDGE_IPS_FILE)
+
+
+# --------------------------------------------------------------------------- dns
+# A caching DNS server for the guests: one more dnsmasq, `pvegw-dns.service`, listening only on the chosen bridges'
+# addresses (port 53). It forwards to upstream servers (and per-domain servers), answers local names (static records
+# and native DHCP reservations) and can catch guests' DNS to other servers (redirect). The DHCP instances keep port=0,
+# so turning DNS on or off never touches DHCP.
+
+DNS_UNIT, DNS_UNIT_PATH = "pvegw-dns", "/etc/systemd/system/pvegw-dns.service"
+DNS_MARK = "# pve-gateway managed DNS"
+
+
+def dns_conf_path():
+    return os.path.join(CONF_DIR, "dns-server", "dnsmasq.conf")
+
+
+def dns_hosts_path():
+    return os.path.join(CONF_DIR, "dns-server", "hosts")
+
+
+def dns_unit_text():
+    return """# Generated by pve-gateway - DNS server for guests (Network tab)
+[Unit]
+Description=pve-gateway DNS server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/dnsmasq --test -C %s
+ExecStart=/usr/sbin/dnsmasq -k -C %s
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""" % (dns_conf_path(), dns_conf_path())
+
+
+def _dns_server(v, what):
+    """An upstream server: IPv4 / IPv6 address, optionally #port (dnsmasq syntax)."""
+    v = str(v).strip()
+    addr, _, port = v.partition("#")
+    try:
+        ipaddress.ip_address(addr)
+    except ValueError:
+        raise ApiError("%s: %s is not an IP address (optionally with #port, e.g. 10.0.0.53#5353)" % (what, v))
+    if port and not (port.isdigit() and 0 < int(port) < 65536):
+        raise ApiError("%s: invalid port in %s" % (what, v))
+    return v
+
+
+def _dns_name(v, what):
+    v = str(v or "").strip().lower().rstrip(".")
+    if not HOSTNAME_RE.match(v):
+        raise ApiError("%s: %s is not a valid DNS name" % (what, v or "(empty)"))
+    return v
+
+
+def dns_listen(cfg, dns=None):
+    """[(bridge, ip)] this DNS server listens on: every IPv4 address of the chosen bridges."""
+    dns = dns or cfg["dns"]
+    return [(x["iface"], x["ip"]) for b in dns["bridges"] for x in bridge_networks(b)]
+
+
+def validate_dns(data, cfg, checks=True):
+    if not isinstance(data, dict):
+        raise ApiError("DNS settings must be an object")
+    d = {"enabled": bool(data.get("enabled", False)), "allow_wan": bool(data.get("allow_wan", False)),
+         "dhcp_names": bool(data.get("dhcp_names", True)), "log_queries": bool(data.get("log_queries", False))}
+    d["bridges"] = []
+    for b in _as_list(data.get("bridges", [])):
+        b = str(b).strip()
+        if b and not IFACE_RE.match(b):
+            raise ApiError("invalid interface name %s" % b)
+        if b and b not in d["bridges"]:
+            d["bridges"].append(b)
+    d["redirect"] = [b for b in (str(x).strip() for x in _as_list(data.get("redirect", []))) if b]
+    for b in d["redirect"]:
+        if b not in d["bridges"]:
+            raise ApiError("DNS redirect on %s needs the DNS server to listen on %s too" % (b, b))
+    d["upstream"] = [_dns_server(x, "upstream") for x in _as_list(data.get("upstream", [])) if str(x).strip()][:8]
+    try:
+        d["cache_size"] = int(data.get("cache_size", 1000))
+    except (TypeError, ValueError):
+        raise ApiError("cache size must be a number")
+    if not 0 <= d["cache_size"] <= 10000:
+        raise ApiError("cache size must be 0-10000 entries")
+    d["domain"] = _dns_name(data["domain"], "local domain") if str(data.get("domain") or "").strip() else ""
+    d["forwards"] = []
+    for f in data.get("forwards", []) or []:
+        if not isinstance(f, dict):
+            raise ApiError("a conditional forward must be an object")
+        dom = _dns_name(f.get("domain"), "conditional forward")
+        servers = [_dns_server(x, "conditional forward %s" % dom) for x in _as_list(f.get("servers", [])) if str(x).strip()]
+        if not servers:
+            raise ApiError("conditional forward %s: give at least one server" % dom)
+        if any(x["domain"] == dom for x in d["forwards"]):
+            raise ApiError("conditional forward %s is listed twice" % dom)
+        d["forwards"].append({"domain": dom, "servers": servers[:4]})
+    d["hosts"] = []
+    for h in data.get("hosts", []) or []:
+        if not isinstance(h, dict):
+            raise ApiError("a host record must be an object")
+        name = _dns_name(h.get("name"), "host record")
+        try:
+            ip = str(ipaddress.ip_address(str(h.get("ip", "")).strip()))
+        except ValueError:
+            raise ApiError("host record %s: %s is not an IP address" % (name, h.get("ip")))
+        d["hosts"].append({"name": name, "ip": ip})
+    d["forwards"], d["hosts"] = d["forwards"][:100], d["hosts"][:1000]
+    if not checks or not d["enabled"]:
+        return d
+    if not d["bridges"]:
+        raise ApiError("choose at least one bridge the DNS server listens on")
+    wan = {x["iface"] for x in host_networks() if x["wan"]}
+    for b in d["bridges"]:
+        if b not in list_ifaces():
+            raise ApiError("interface %s does not exist on this host" % b)
+        if not bridge_networks(b):
+            raise ApiError("bridge %s has no IPv4 address to listen on" % b)
+        if b in wan and not d["allow_wan"]:
+            raise ApiError("%s is the WAN interface - a DNS server there answers the internet (open resolver, used for "
+                           "attacks); tick \"Allow on the WAN interface\" only if a firewall limits it" % b)
+    if not d["upstream"]:
+        d["upstream"] = host_resolvers()
+    own = {ip for _, ip in dns_listen(cfg, d)}
+    for s in d["upstream"] + [x for f in d["forwards"] for x in f["servers"]]:
+        if s.partition("#")[0] in own:
+            raise ApiError("%s is this DNS server itself - it would ask itself in a loop" % s)
+    if not dnsmasq_present():
+        raise ApiError(DNSMASQ_MISSING)
+    busy = dns_port_conflicts(cfg, d)
+    if busy:
+        raise ApiError(busy[0])
+    return d
+
+
+def dns_hosts_text(cfg):
+    """Static records + native DHCP reservation names (hostname and hostname.<domain>, which dnsmasq adds)."""
+    d = cfg["dns"]
+    lines = ["%s %s" % (h["ip"], h["name"]) for h in d["hosts"]]
+    if d["dhcp_names"]:
+        static = {h["name"] for h in d["hosts"]}
+        for n in cfg.get("dhcp", {}).get("networks", []):
+            if n["enabled"]:
+                lines += ["%s %s" % (r["ip"], r["hostname"]) for r in n["reservations"] if r["hostname"] and r["hostname"] not in static]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def build_dns(cfg):
+    d = cfg["dns"]
+    ips = [ip for _, ip in dns_listen(cfg)]
+    lines = [DNS_MARK, "# Generated by pve-gateway %s - managed on the Network tab; changes here are overwritten." % VERSION,
+             "listen-address=%s" % ",".join(ips), "bind-interfaces", "no-resolv", "no-hosts",
+             "domain-needed", "bogus-priv", "cache-size=%d" % d["cache_size"], "addn-hosts=%s" % dns_hosts_path()]
+    lines += ["server=%s" % s for s in d["upstream"]]
+    for f in d["forwards"]:  # also reverse zones, e.g. 10.in-addr.arpa
+        lines += ["server=/%s/%s" % (f["domain"], s) for s in f["servers"]]
+    if d["domain"]:
+        lines += ["local=/%s/" % d["domain"], "domain=%s" % d["domain"], "expand-hosts"]
+    for b in d["bridges"]:
+        lines.append("no-dhcp-interface=%s" % b)  # DHCP stays with pvegw-dhcp@<bridge>
+    if d["log_queries"]:
+        lines.append("log-queries")
+    lines += ["pid-file=/run/pvegw-dns.pid", "log-facility=-"]
+    return "\n".join(lines) + "\n"
+
+
+def dns_unit_state():
+    rc, out = sh(["systemctl", "is-active", DNS_UNIT])
+    lines = out.strip().splitlines()
+    st = lines[-1].strip() if lines and not lines[-1].startswith("(") else ("active" if rc == 0 else "inactive")
+    for _ in range(10):
+        if st not in ("activating", "deactivating", "reloading"):
+            break
+        time.sleep(0.5)
+        rc, out = sh(["systemctl", "is-active", DNS_UNIT])
+        st = out.strip().splitlines()[-1].strip() if out.strip() else "inactive"
+    return st
+
+
+def dns_journal(n=8):
+    rc, out = sh(["journalctl", "-u", DNS_UNIT, "-n", str(n), "--no-pager", "-o", "cat"])
+    return out.strip() if rc == 0 else ""
+
+
+def dns_port_users():
+    """Who listens on port 53: [{"proto", "addr", "proc"}]."""
+    rc, out = sh(["ss", "-Hlntup", "sport", "=", ":53"])
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.search(r"\s(\[?[0-9a-fA-F:.*]+\]?)(?:%\S+)?:53\s", " " + line + " ")
+        if not m:
+            continue
+        p = re.search(r'users:\(\("([^"]+)"', line)
+        res.append({"proto": line.split()[0], "addr": m.group(1).strip("[]"), "proc": p.group(1) if p else "?"})
+    return res
+
+
+def dns_port_conflicts(cfg, d=None):
+    d = d or cfg["dns"]
+    ours = dns_unit_state() == "active"
+    mine = {ip for _, ip in dns_listen(cfg, d)} | {ip for _, ip in (dns_listen(cfg) if cfg["dns"]["enabled"] else [])}
+    out, seen = [], set()
+    for u in dns_port_users():
+        if u["addr"] in ("0.0.0.0", "*", "::") and (u["proc"], "*") not in seen:
+            seen.add((u["proc"], "*"))
+            out.append("%s listens on port 53 on all addresses - stop it, or make it listen on specific addresses "
+                       "(for systemd-resolved its stub on 127.0.0.53 is fine)" % u["proc"])
+        elif u["addr"] in mine and not (ours and u["proc"] == "dnsmasq") and (u["proc"], u["addr"]) not in seen:
+            seen.add((u["proc"], u["addr"]))
+            out.append("%s already answers DNS on %s - stop it first" % (u["proc"], u["addr"]))
+    return out
+
+
+def _test_dns(cfg):
+    if not cfg["dns"]["enabled"] or DRY_RUN:
+        return None
+    if not dnsmasq_present():
+        return DNSMASQ_MISSING
+    d = tempfile.mkdtemp(prefix="pvegw-dns-")
+    try:
+        p = os.path.join(d, "c")
+        atomic_write(p, build_dns(cfg).replace(dns_hosts_path(), os.path.join(d, "h")), 0o600)
+        atomic_write(os.path.join(d, "h"), dns_hosts_text(cfg), 0o600)
+        rc, out = run(["dnsmasq", "--test", "-C", p], check_only=True)
+        return None if rc == 0 else "dnsmasq --test (DNS): %s" % out[-300:]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _dns_view(cfg):
+    return (build_dns(cfg), dns_hosts_text(cfg)) if cfg["dns"]["enabled"] else None
+
+
+def apply_dns(new, old=None, user="system", what="config change"):
+    """Start / restart / reload (hosts only) / stop pvegw-dns. Returns error or None."""
+    if DRY_RUN:
+        if new["dns"]["enabled"]:
+            log("[dry-run] would write %s:\n%s" % (dns_conf_path(), build_dns(new).rstrip()))
+        return None
+    if not new["dns"]["enabled"]:
+        if os.path.exists(dns_conf_path()) or dns_unit_state() in ("active", "failed"):
+            run(["systemctl", "disable", "--now", DNS_UNIT])
+            for p in (dns_conf_path(), dns_hosts_path()):
+                if os.path.exists(p):
+                    os.remove(p)
+            log("%s: stopped the DNS server (%s)" % (user, what))
+        return None
+    if not dnsmasq_present():
+        return DNSMASQ_MISSING
+    up = host_path(DNS_UNIT_PATH)
+    if _read(up) != dns_unit_text():
+        atomic_write(up, dns_unit_text(), 0o644)
+        run(["systemctl", "daemon-reload"])
+    conf, hosts = build_dns(new), dns_hosts_text(new)
+    cur_conf, cur_hosts, state = _read(dns_conf_path()), _read(dns_hosts_path()), dns_unit_state()
+    if conf == cur_conf and hosts == (cur_hosts or "") and state == "active":
+        return None
+    atomic_write(dns_hosts_path(), hosts, 0o644, 0o700)
+    atomic_write(dns_conf_path(), conf, 0o644, 0o700)
+    if conf == cur_conf and state == "active":
+        rc, out = run(["systemctl", "reload", DNS_UNIT])
+        action = "reloaded its names"
+    else:
+        rc, out = run(["systemctl", "restart", DNS_UNIT])
+        action = "started" if state != "active" else "restarted"
+        if rc == 0:
+            run(["systemctl", "enable", DNS_UNIT])
+    state = dns_unit_state() if rc == 0 else "failed"
+    if state != "active":
+        j = dns_journal()
+        why = out.strip()[-200:] or state
+        return ("the DNS server did not start (%s): %s" % (why, j.splitlines()[-1])) if j else \
+            "the DNS server did not start (%s)" % why
+    log("%s: DNS server %s (%s)" % (user, action, what))
+    return None
+
+
+def _dns_artifact(o, n):
+    if not n["dns"]["enabled"]:
+        return "(DNS server stopped and its config removed)\n"
+    return "# %s\n%s\n# %s\n%s" % (dns_conf_path(), build_dns(n), dns_hosts_path(), dns_hosts_text(n) or "(no names)\n")
+
+
+def dns_redirect_rules(cfg):
+    """nat PREROUTING lines that send guests' DNS for other servers to ours. Deliberately not --dst-type LOCAL:
+    these packets are addressed to someone else (8.8.8.8, ...) - only DNS (port 53) from the chosen bridges."""
+    d = cfg.get("dns") or {}
+    if not d.get("enabled"):
+        return []
+    out = []
+    for br in d.get("redirect", []):
+        ips = [x["ip"] for x in bridge_networks(br)]
+        if not ips:
+            continue
+        for p in ("udp", "tcp"):
+            out.append('-A %s -i %s -p %s -m %s --dport 53 ! -d %s -m comment --comment "gw:dns" -j DNAT --to-destination %s'
+                       % (CH_PRE, br, p, p, ips[0], ips[0]))
+    return out
+
+
+def dns_query(server, name, qtype=1, timeout=2.0):
+    """One DNS question over UDP -> (rcode, [answers]) - for the Test button and the health check."""
+    if MOCK:
+        try:
+            return MOCK.dns_query(server, name, qtype)
+        except OSError as e:
+            raise ApiError("no answer from %s: %s" % (server, e), 502)
+    qid = random.getrandbits(16)
+    q = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + b"".join(
+        bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\0" + struct.pack("!HH", qtype, 1)
+    s = socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (server, 53))
+        data = s.recv(4096)
+    except OSError as e:
+        raise ApiError("no answer from %s: %s" % (server, e), 502)
+    finally:
+        s.close()
+    if len(data) < 12 or struct.unpack("!H", data[:2])[0] != qid:
+        raise ApiError("invalid answer from %s" % server, 502)
+    flags, qd, an = struct.unpack("!HHH", data[2:8])
+    pos = 12
+
+    def skip_name(p):
+        while p < len(data):
+            ln = data[p]
+            if ln == 0:
+                return p + 1
+            if ln >= 0xC0:
+                return p + 2
+            p += ln + 1
+        return p
+    for _ in range(qd):
+        pos = skip_name(pos) + 4
+    answers = []
+    for _ in range(an):
+        pos = skip_name(pos)
+        if pos + 10 > len(data):
+            break
+        t, _, _, ln = struct.unpack("!HHIH", data[pos:pos + 10])
+        rd = data[pos + 10:pos + 10 + ln]
+        pos += 10 + ln
+        if t == 1 and ln == 4:
+            answers.append(socket.inet_ntoa(rd))
+        elif t == 28 and ln == 16:
+            answers.append(str(ipaddress.IPv6Address(rd)))
+    return flags & 0xF, answers
+
+
+DNS_RCODES = {0: "ok", 2: "server failure", 3: "no such name", 5: "refused"}
+
+
+def dns_status(cfg):
+    d = cfg["dns"]
+    st = dns_unit_state() if d["enabled"] else "off"
+    return {"state": st, "listen": [{"bridge": b, "ip": ip} for b, ip in dns_listen(cfg)] if d["enabled"] else [],
+            "journal": dns_journal() if st not in ("active", "off") else "",
+            "names": len(dns_hosts_text(cfg).splitlines()) if d["enabled"] else 0}
+
+
+def dns_checks(add, cfg):
+    d = cfg["dns"]
+    if not d["enabled"]:
+        return
+    s = dns_status(cfg)
+    if s["state"] != "active":
+        add("DNS server", "fail", "the instance is %s - see Debug > DNS server; journal: %s" % (
+            s["state"], (s["journal"].splitlines() or ["(empty)"])[-1]))
+        return
+    if not s["listen"]:
+        add("DNS server", "fail", "none of %s has an IPv4 address - guests can't reach it" % ", ".join(d["bridges"]))
+        return
+    ip = s["listen"][0]["ip"]
+    try:
+        rc, ans = dns_query(ip, "proxmox.com")
+        add("DNS server", "ok" if rc == 0 and ans else "warn",
+            "answers on %s; proxmox.com -> %s" % (", ".join(x["ip"] for x in s["listen"]), ", ".join(ans)) if rc == 0 and ans else
+            "answers on %s, but proxmox.com gives: %s - check the upstream servers" % (ip, DNS_RCODES.get(rc, "error %d" % rc)))
+    except ApiError as e:
+        add("DNS server", "fail", "running, but %s - check the firewall and the listen addresses" % e)
+    for msg in dns_port_conflicts(cfg):
+        add("DNS server: port 53", "fail", msg)
+
+
 # --------------------------------------------------------------------------- updates
 
 UPDATE = {"latest": None, "changes": [], "checked": None, "error": None, "running": False, "started": None}
@@ -4138,11 +6310,15 @@ def update_checker():
 
 BACKUP_NAME_RE = re.compile(r"^pve-gateway-\d{8}-\d{6}(?:-[a-z0-9-]{1,24})?\.tar\.gz$")
 BACKUP_MAX = 30 * 1024 * 1024  # uploaded / unpacked size limit
-BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "upload": 10}
+BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "pre-change": 20, "pre-import": 10, "upload": 10}
 # which config keys each restorable part covers; host-specific keys (listen, port, cert, key, nginx_conf,
 # nginx_stream_conf, acme_webroot, letsencrypt_dir, protected_ports) are never taken from a backup
 BACKUP_PARTS = {
     "rules": ("Port rules", ["rules", "forward_accept"]),
+    "nat": ("Outbound NAT", ["nat"]),
+    "dhcp": ("Native DHCP (settings and reservations)", ["dhcp"]),
+    "bridge_ips": ("Bridge addresses", ["bridge_ips"]),
+    "dns": ("DNS server", ["dns"]),
     "domains": ("Domains and wildcard certificates", ["domains", "wildcards", "acme_email", "nginx_ipv6", "nginx_http2",
                                                         "nginx_server_tokens", "nginx_session_tickets"]),
     "monitoring": ("Health checks and alerts", ["monitors", "alerts"]),
@@ -4227,7 +6403,9 @@ def make_backup(cfg, secrets=True, certs=False, reason="manual"):
 
 
 def backup_counts(cfg):
-    return {"rules": len(cfg["rules"]), "domains": len(cfg["domains"]), "wildcards": len(cfg["wildcards"]),
+    return {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "dhcp": len(cfg["dhcp"]["networks"]),
+            "bridge_ips": len(cfg["bridge_ips"]),
+            "reservations": sum(len(n["reservations"]) for n in cfg["dhcp"]["networks"]), "domains": len(cfg["domains"]), "wildcards": len(cfg["wildcards"]),
             "monitors": len(cfg["monitors"]), "firewall_rules": len(cfg["firewall"]["rules"]),
             "tunnels": len(cfg["wireguard"]["tunnels"]),
             "peers": sum(len(t["peers"]) for t in cfg["wireguard"]["tunnels"])}
@@ -4242,10 +6420,7 @@ def store_backup(data, reason):
     while os.path.exists(os.path.join(d, name)):  # two in the same second
         time.sleep(1)
         name = "pve-gateway-%s-%s.tar.gz" % (time.strftime("%Y%m%d-%H%M%S"), reason)
-    fd = os.open(os.path.join(d, name + ".tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(os.path.join(d, name + ".tmp"), os.path.join(d, name))
+    atomic_write(os.path.join(d, name), data, 0o600)
     same = sorted(f for f in os.listdir(d) if BACKUP_NAME_RE.match(f) and f.endswith("-%s.tar.gz" % reason))
     for old in same[:-BACKUP_KEEP.get(reason, 10)]:
         os.remove(os.path.join(d, old))
@@ -4306,7 +6481,8 @@ def backup_info(name):
     cfg = normalize_config(raw)
     parts = {}
     for key, (label, _) in BACKUP_PARTS.items():
-        n = {"rules": len(cfg["rules"]), "domains": len(cfg["domains"]) + len(cfg["wildcards"]),
+        n = {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "bridge_ips": len(cfg["bridge_ips"]),
+             "dhcp": sum(len(x["reservations"]) for x in cfg["dhcp"]["networks"]) + len(cfg["dhcp"]["networks"]), "domains": len(cfg["domains"]) + len(cfg["wildcards"]),
              "monitoring": len(cfg["monitors"]), "firewall": len(cfg["firewall"]["rules"]),
              "vpn": len(cfg["wireguard"]["tunnels"])}.get(key)
         parts[key] = {"label": label, "count": n}
@@ -4340,11 +6516,7 @@ def list_backups():
 
 
 def _write_secret_file(path, data):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(path + ".tmp", path)
+    atomic_write(path, data, 0o600, 0o700)
 
 
 def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True):
@@ -4408,13 +6580,12 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                 if not files.get("wireguard/%s.key" % t["id"]) and not wg_secret(t["id"] + ".key"):
                     raise ApiError("the backup has no private key for tunnel %s (made without secrets) - restore it "
                                    "without \"WireGuard VPN\", or use a backup that includes secrets" % t["name"])
-        safety_data, _ = make_backup(old, secrets=True, certs=False, reason="pre-restore")
-        safety = store_backup(safety_data, "pre-restore")
+        safety = safety_backup(old, "pre-restore")
         before = {p: (open(p, "rb").read() if os.path.exists(p) else None) for p in writes}
         for p, data in writes.items():
             _write_secret_file(p, data)
 
-        def rollback():
+        def undo():  # the secret files go back too when applying fails
             for p, data in before.items():
                 if data is None:
                     try:
@@ -4423,19 +6594,20 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                         pass
                 else:
                     _write_secret_file(p, data)
-            apply_rules(old)
-            apply_nginx(old)
-            apply_wg(old, new)
-            if old["fail2ban"]["managed"] or new["fail2ban"]["managed"]:
-                apply_f2b(old)
-        err = apply_rules(new) or apply_nginx(new) or apply_wg(new, old)
-        if not err and (old["fail2ban"] != new["fail2ban"]):
-            err = apply_f2b(new)
-        if err:
-            rollback()
-            raise ApiError("restore failed, nothing was changed: %s" % err, 500)
-        save_config(new)
-        STATE["cfg"] = new
+        if "firewall" in parts:
+            new["firewall"] = fw_new
+        # a restored, enabled firewall gets the usual keep-or-revert window; the CLI has no browser to confirm in
+        confirm = ("firewall",) if "firewall" in parts and fw_window and fw_new["enabled"] else ()
+        if "nat" in parts and fw_window and nat_needs_confirm(old, new):
+            confirm += ("nat",)
+        if "bridge_ips" in parts and fw_window and old["bridge_ips"]:
+            confirm += ("bridge_ips",)
+        try:
+            txn(new, user, "restore of backup %s (%s)" % (name, ", ".join(parts)), old=old, confirm=confirm, undo=undo)
+        except ApiError as e:
+            msg = str(e)
+            raise ApiError(("restore failed: %s" if "nothing was changed" in msg or "also failed" in msg else
+                            "restore failed, nothing was changed: %s") % msg, 500)
         restored_certs = []
         if "domains" in parts:
             restored_certs, skipped = restore_certs(new, files, links)
@@ -4443,23 +6615,13 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                 apply_nginx(new)
             if skipped:
                 warnings.append("certificates already on this host were kept: " + ", ".join(skipped))
-        if "firewall" in parts and fw_window:
-            fw_change(dict(new, firewall=fw_new), user)
-        elif "firewall" in parts:  # CLI: no browser to confirm in - applied and saved directly
-            new = dict(new, firewall=fw_new)
-            err = apply_fw(new, old["firewall"])
-            if err:
-                warnings.append("firewall not restored: %s" % err)
-            else:
-                save_config(new)
-                STATE["cfg"] = new
         missing = [d["domain"] for d in new["domains"] if "domains" in parts and d["enabled"] and d["tls"] == "letsencrypt"
                    and not cert_info(new, d["domain"], fresh=True)["exists"]]
         if missing:
             warnings.append("no certificate yet for %s - click Cert on the Domains tab" % ", ".join(missing[:5]))
     log("%s restored %s from %s (safety backup: %s)" % (user, ", ".join(parts), name, safety))
     return {"ok": True, "safety": safety, "certs": restored_certs, "warnings": warnings,
-            "firewall_pending": bool(FW_PENDING.get("deadline"))}
+            "firewall_pending": "firewall" in PENDING}
 
 
 def restore_certs(cfg, files, links):
@@ -4509,6 +6671,363 @@ def backup_loop():
         except Exception as e:  # never let the loop die
             log("daily backup failed: %s" % e, "error")
         time.sleep(3600)
+
+
+# --------------------------------------------------------------------------- transactions
+# Every change that touches the host goes through txn(): Validate (the caller) -> safety backup (where required) ->
+# Dry-run (build + test) -> Apply -> Verify -> Commit (save_config). If a step fails, the parts already applied go
+# back to the previous config, that is verified too, and the error says which state the host is in.
+# Risky parts (the firewall; later outbound NAT on the WAN and gateway bridge IPs) are commit-confirmed: applied, but
+# saved only once the admin confirms within CONFIRM_SECONDS. A server-side timer reverts them otherwise, so a lost
+# browser or session can't leave the host locked out.
+
+CONFIRM_SECONDS = 60
+PENDING = {}  # component -> {"old": {cfg key: value}, "deadline": ts, "timer": Timer, "token": object, "user", "what"}
+CONFIRMABLE = {"firewall": ("firewall",), "nat": ("nat",), "bridge_ips": ("bridge_ips",)}  # pending part -> the config keys it holds back
+SECRET_FIELDS = ("pass_hash", "telegram_token", "webhook", "private_key", "preshared_key", "psk", "password", "secret")
+
+
+class DryRun(Exception):
+    """Raised by txn(dry_run=True): the HTTP layer answers 200 with the preview, nothing was changed."""
+
+    def __init__(self, preview):
+        Exception.__init__(self, "dry run")
+        self.preview = preview
+
+
+def atomic_write(path, data, mode=0o600, dir_mode=None):
+    """Write <path>.tmp, fsync, rename: readers never see half a file. data: str or bytes; None removes the file."""
+    if data is None:
+        if os.path.lexists(path):
+            os.remove(path)
+        return
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, **({"mode": dir_mode} if dir_mode else {}))
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)  # O_CREAT's mode is ignored for an existing .tmp
+        with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def _secret_key(k):
+    return any(s in str(k).lower() for s in SECRET_FIELDS)
+
+
+def _masked(v, key=""):
+    if _secret_key(key):
+        return "(hidden)" if v else v
+    if isinstance(v, dict):
+        return {k: _masked(x, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_masked(x) for x in v]
+    return v
+
+
+def _brief(v, key=""):
+    v = _masked(v, key)
+    s = v if isinstance(v, str) else json.dumps(v, sort_keys=True, ensure_ascii=False)
+    return s if len(s) <= 120 else s[:117] + "..."
+
+
+def _item_label(x):
+    for k in ("name", "label", "cidr", "bridge", "domain", "zone", "ext_port", "source", "hostname", "ip"):
+        if x.get(k):
+            return str(x[k])
+    return str(x.get("id", "?"))
+
+
+def _keyed(v):
+    return isinstance(v, list) and all(isinstance(x, dict) and "id" in x for x in v)
+
+
+def cfg_diff(old, new, path=""):
+    """What changes between two configs: [{"op": add|remove|change, "path", "old", "new"}], secrets hidden.
+    Lists of objects are matched by id, so editing one rule shows as that rule's fields, not as a new list."""
+    out = []
+
+    def d(op, p, o, n, key=""):
+        out.append({"op": op, "path": p, "old": None if o is None else _brief(o, key),
+                    "new": None if n is None else _brief(n, key)})
+    if isinstance(old, dict) and isinstance(new, dict):
+        for k in sorted(set(old) | set(new), key=str):
+            p = "%s.%s" % (path, k) if path else str(k)
+            if k not in old:
+                d("add", p, None, new[k], k)
+            elif k not in new:
+                d("remove", p, old[k], None, k)
+            elif old[k] != new[k]:
+                if _secret_key(k):
+                    d("change", p, "(hidden)", "(hidden)")
+                else:
+                    out.extend(cfg_diff(old[k], new[k], p))
+    elif _keyed(old) and _keyed(new) and (old or new):
+        ob, nb = {x["id"]: x for x in old}, {x["id"]: x for x in new}
+        for x in old:
+            if x["id"] not in nb:
+                d("remove", "%s[%s]" % (path, _item_label(x)), x, None)
+        for x in new:
+            p = "%s[%s]" % (path, _item_label(x))
+            if x["id"] not in ob:
+                d("add", p, None, x)
+            elif ob[x["id"]] != x:
+                out.extend(cfg_diff(ob[x["id"]], x, p))
+        if [i for i in (x["id"] for x in old) if i in nb] != [i for i in (x["id"] for x in new) if i in ob]:
+            d("change", path + " (order)", [_item_label(x) for x in old], [_item_label(x) for x in new])
+    else:
+        d("change", path, old, new, path.rsplit(".", 1)[-1])
+    return out
+
+
+def fmt_diff(x):
+    return {"add": "+ %s = %s" % (x["path"], x["new"]), "remove": "- %s (was %s)" % (x["path"], x["old"])}.get(
+        x["op"], "~ %s: %s -> %s" % (x["path"], x["old"], x["new"]))
+
+
+def _nginx_view(cfg):
+    if not cfg.get("domains") and not proxy_rules(cfg):
+        return None
+    return build_nginx(cfg), build_nginx_stream(cfg, True)
+
+
+def _fw_changed(o, n):
+    return o["firewall"] != n["firewall"] or (n["firewall"]["enabled"] and fw_safety(o) != fw_safety(n))
+
+
+def _verify_rules(cfg):
+    return None if DRY_RUN or hooks_active() else "pve-gateway's iptables hooks are missing after the apply"
+
+
+def _test_rules(cfg):
+    if DRY_RUN:
+        return None
+    rc, out = run(["iptables-restore", "--test", "--noflush"], build_ruleset(cfg), check_only=True)
+    return None if rc == 0 else "iptables-restore --test: " + out[-300:]
+
+
+def _test_fw(cfg):
+    if cfg["firewall"]["backend"] != "custom" or DRY_RUN:
+        return None
+    for v6, restore in ((False, "iptables-restore"), (True, "ip6tables-restore")):
+        rc, out = run([restore, "--test", "--noflush"], fw_iptables(cfg, v6), check_only=True)
+        if rc != 0:
+            return "%s --test: %s" % (restore, out[-300:])
+    return None
+
+
+def _fw_artifact(cfg):
+    if cfg["firewall"]["backend"] == "custom":
+        return fw_iptables(cfg, False) + fw_iptables(cfg, True)
+    rows = [(a, p, ",".join(po), s or "any", why) for a, p, po, s, why, _ in fw_safety(cfg)] if cfg["firewall"]["enabled"] else []
+    rows += [(r["action"], r["proto"], ",".join(r["ports"]), r["source"] or "any", r["comment"] or r["id"])
+             for r in cfg["firewall"]["rules"] if r["enabled"] and cfg["firewall"]["enabled"]]
+    return "".join("%s %s %s from %s (%s)\n" % r for r in rows) or "(no pve-gateway rules in the Proxmox firewall)\n"
+
+
+def _wg_artifact(o, n):
+    ob = {t["id"]: t for t in o["wireguard"]["tunnels"]}
+    out = []
+    for t in n["wireguard"]["tunnels"]:
+        if ob.get(t["id"]) != t:
+            conf = re.sub(r"(?m)^(PrivateKey|PresharedKey) = .*$", r"\1 = (hidden)", wg_server_conf(t))
+            out.append("# %s\n%s" % (wg_conf_path(t), scrub(conf)))
+    gone = [t["name"] for t in o["wireguard"]["tunnels"] if t["id"] not in {x["id"] for x in n["wireguard"]["tunnels"]}]
+    if gone:
+        out.append("# stopped and removed: %s\n" % ", ".join(gone))
+    return "\n".join(out)
+
+
+def _dhcp_artifact(o, n):
+    ob = {x["id"]: x for x in o["dhcp"]["networks"]}
+    out = []
+    for x in n["dhcp"]["networks"]:
+        if ob.get(x["id"]) != x:
+            out.append("# %s\n%s# %s\n%s" % (dhcp_conf_path(x["bridge"]), build_dnsmasq(x) if x["enabled"] else "(disabled - instance stopped)\n",
+                                             dhcp_hosts_path(x["bridge"]), build_hosts(x) or "(no reservations)\n"))
+    gone = [x["bridge"] for x in o["dhcp"]["networks"] if x["id"] not in {y["id"] for y in n["dhcp"]["networks"]}]
+    if gone:
+        out.append("# DHCP stopped and removed on: %s\n" % ", ".join(gone))
+    return "\n".join(out)
+
+
+# (key, changed(old, new), apply(new, old, user, what) -> error, verify(cfg) -> error, test(cfg) -> error,
+#  artifact(old, new) -> text). Applied in this order and rolled back in reverse.
+COMPONENTS = (
+    ("wireguard", lambda o, n: o["wireguard"]["tunnels"] != n["wireguard"]["tunnels"],
+     lambda n, o, u, w: apply_wg(n, o, u, w), None, None, _wg_artifact),
+    ("bridge_ips", lambda o, n: o["bridge_ips"] != n["bridge_ips"], lambda n, o, u, w: apply_bridge_ips(n, o, u, w),
+     _verify_bridge_ips, None, _bridge_ips_artifact),
+    ("rules", lambda o, n: build_ruleset(o) != build_ruleset(n), lambda n, o, u, w: apply_rules(n),
+     _verify_rules, _test_rules, lambda o, n: build_ruleset(n)),
+    ("nginx", lambda o, n: _nginx_view(o) != _nginx_view(n), lambda n, o, u, w: apply_nginx(n), None, None,
+     lambda o, n: "\n".join(x for x in (_nginx_view(n) or ("(no nginx config)",)) if x)),
+    ("dhcp", lambda o, n: o["dhcp"] != n["dhcp"], lambda n, o, u, w: apply_dhcp(n, o, u, w), None, _test_dhcp, _dhcp_artifact),
+    ("dns", lambda o, n: _dns_view(o) != _dns_view(n), lambda n, o, u, w: apply_dns(n, o, u, w), None, _test_dns, _dns_artifact),
+    ("firewall", _fw_changed, lambda n, o, u, w: apply_fw(n, o["firewall"]), None, _test_fw, lambda o, n: _fw_artifact(n)),
+    ("fail2ban", lambda o, n: o["fail2ban"] != n["fail2ban"], lambda n, o, u, w: apply_f2b(n), None, None,
+     lambda o, n: json.dumps(n["fail2ban"], indent=2) + "\n"),
+)
+COMP = {c[0]: c for c in COMPONENTS}
+
+
+def changed_components(old, new):
+    """The parts of the host a config change touches, in apply order - only those are applied."""
+    return [c[0] for c in COMPONENTS if c[1](old, new)]
+
+
+def safety_backup(cfg, reason="pre-change"):
+    """A local backup of the config (with secrets) before a risky change, so it can be undone from Settings > Backups."""
+    try:
+        data, _ = make_backup(cfg, secrets=True, certs=False, reason=reason)
+        return store_backup(data, reason)
+    except (OSError, ApiError, tarfile.TarError) as e:
+        raise ApiError("cannot take the safety backup, nothing was changed: %s" % e, 500)
+
+
+def txn_preview(old, new, comps, diff, confirm):
+    res = {"dry_run": True, "changes": diff, "components": comps, "confirm": confirm, "tests": {}, "artifacts": {}}
+    for c in comps:
+        _, _, _, _, test, artifact = COMP[c]
+        res["tests"][c] = (test(new) if test else None) or "ok"
+        try:
+            res["artifacts"][c] = artifact(old, new)
+        except (ApiError, OSError, ValueError) as e:
+            res["artifacts"][c] = "(cannot build: %s)" % e
+    return res
+
+
+def _apply_parts(keys, new, old, user, what):
+    """Apply the given components (in COMPONENTS order) -> [error per failed part]."""
+    errs = []
+    for c in keys:
+        _, _, apply, verify, _, _ = COMP[c]
+        err = apply(new, old, user, what) or (verify(new) if verify else None)
+        if err:
+            errs.append("%s: %s" % (c, err))
+    return errs
+
+
+def txn(new, user, what, old=None, confirm=(), safety=None, dry_run=False, undo=None):
+    """Apply a validated config and save it, or change nothing. confirm: components kept only if confirmed in time
+    (pending_confirm); safety: take a safety backup (reason) first; undo: called after a rollback (e.g. to restore
+    files the caller wrote). -> {"changed", "changes", "pending", "safety"}; raises ApiError or DryRun."""
+    with LOCK:
+        old = STATE["cfg"] if old is None else old
+        diff = cfg_diff(old, new)
+        comps = changed_components(old, new)
+        touched = [c for c in CONFIRMABLE if any(old.get(k) != new.get(k) for k in CONFIRMABLE[c])]
+        # a part changed again while it waits stays on probation: keeping it means confirming the newest state
+        confirm = [c for c in touched if (comps and c in confirm) or c in PENDING]
+        if dry_run:
+            raise DryRun(txn_preview(old, new, comps, diff, confirm))
+        for c in comps:  # dry-run first: a ruleset iptables-restore refuses never reaches the host
+            test = COMP[c][4]
+            err = test(new) if test else None
+            if err:
+                raise ApiError("%s - nothing was changed" % err, 400)
+        saved = safety_backup(old, safety) if safety and comps else None
+        applied, err = [], None
+        for c in comps:
+            applied.append(c)
+            errs = _apply_parts([c], new, old, user, what)
+            if errs:
+                err = errs[0].split(": ", 1)[1]
+                break
+        if err:
+            problems = _apply_parts(list(reversed(applied)), old, new, user, "rollback: " + what)
+            if undo:
+                undo()
+            log("%s: %s failed (%s) - %s" % (user, what, err, "rolled back" if not problems else
+                                               "ROLLBACK FAILED: " + "; ".join(problems)), "error")
+            if problems:
+                raise ApiError("%s (restoring the previous configuration also failed: %s)" % (err, "; ".join(problems)), 500)
+            raise ApiError(err, 500)
+        for c in confirm:
+            pending_start(c, old, user, what)
+        STATE["cfg"] = new
+        save_config(new)  # pending parts are saved with their previous values
+    log("%s: %s (%s)%s" % (user, what, ", ".join(comps) or "settings only",
+                          " - waiting for confirmation" if confirm else ""))
+    for x in diff[:100]:
+        log("  " + fmt_diff(x), "debug")
+    return {"changed": comps, "changes": diff, "pending": confirm, "safety": saved}
+
+
+def persisted(cfg):
+    """The config as it is saved: parts waiting for confirmation keep their previous value on disk."""
+    held = {}
+    for p in PENDING.values():
+        held.update(p["old"])
+    return dict(cfg, **held) if held else cfg
+
+
+def pending_start(comp, old, user, what):
+    p = PENDING.get(comp)
+    if p:  # changed again within the window: going back still means the last confirmed state
+        p["timer"].cancel()
+        held = p["old"]
+    else:
+        held = {k: json.loads(json.dumps(old[k])) for k in CONFIRMABLE[comp]}
+    token = object()
+    t = threading.Timer(CONFIRM_SECONDS, pending_revert, args=(comp, "timer", token))
+    t.daemon = True
+    PENDING[comp] = {"old": held, "deadline": time.time() + CONFIRM_SECONDS, "timer": t, "token": token,
+                     "user": user, "what": what}
+    t.start()
+
+
+def _pending_drop(comp):
+    p = PENDING.pop(comp, None)
+    if p:
+        p["timer"].cancel()
+
+
+def pending_confirm(comp, user):
+    with LOCK:
+        if comp not in PENDING:
+            raise ApiError("nothing to confirm - the change was already reverted or kept", 409)
+        what = PENDING[comp]["what"]
+        _pending_drop(comp)
+        save_config(STATE["cfg"])
+    log("%s confirmed: %s" % (user, what))
+
+
+def pending_revert(comp, user, token=None):
+    """Put the held-back part back (Revert button or the timer). -> list of problems."""
+    with LOCK:
+        p = PENDING.get(comp)
+        if not p or (token is not None and p["token"] is not token):
+            return []  # already confirmed / reverted, or a newer change restarted the window
+        _pending_drop(comp)
+        cur = STATE["cfg"]
+        back = dict(cur, **p["old"])
+        problems = _apply_parts(changed_components(cur, back), back, cur, user, "revert: " + p["what"])
+        STATE["cfg"] = back
+        save_config(back)
+    if token is not None:
+        log("%s was not confirmed within %d s - the previous state is back" % (p["what"], CONFIRM_SECONDS), "warn")
+    else:
+        log("%s reverted: %s" % (user, p["what"]))
+    for x in problems:
+        log("revert: " + x, "error")
+    return problems
+
+
+def pending_state():
+    now = time.time()
+    return [{"component": c, "what": p["what"], "user": p["user"], "seconds": max(0, int(p["deadline"] - now))}
+            for c, p in sorted(PENDING.items())]
 
 
 # --------------------------------------------------------------------------- auth
@@ -4600,6 +7119,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def dry_run(self):
+        return "dry_run=1" in (urllib.parse.urlsplit(self.path).query or "")
+
     def body(self):
         raw = (self.headers.get("Content-Length") or "0").strip()
         if not raw.isdigit():  # "-1" would make rfile.read() read until the client hangs up
@@ -4683,6 +7205,8 @@ class Handler(BaseHTTPRequestHandler):
             if not user:
                 return self.send(401, {"error": "login required"})
             self.api(method, path, user)
+        except DryRun as e:  # ?dry_run=1: what would change, nothing applied
+            self.send(200, e.preview)
         except ApiError as e:
             self.send(e.code, {"error": str(e)})
         except Exception:
@@ -4754,13 +7278,23 @@ class Handler(BaseHTTPRequestHandler):
                 "domains": cfg["domains"], "domain_status": domain_status(cfg), "acme_email": cfg.get("acme_email", ""),
                 "wildcards": cfg["wildcards"], "wildcard_status": wildcard_status(cfg), "dns_providers": DNS_PROVIDERS,
                 "nginx": {"last_apply": NGINX["last_apply"], "last_error": NGINX["last_error"]},
+                "pending": pending_state(),
             })
         if path == "/api/wireguard" and method == "GET":
             tunnels = []
             for t in cfg["wireguard"]["tunnels"]:
-                tunnels.append(dict(t, status=wg_status(t), peers=[dict(p, has_key=bool(wg_secret(p["id"] + ".key")))
-                                                                   for p in t["peers"]]))
-            return self.send(200, {"installed": wg_installed(), "job": WG_JOB, "tunnels": tunnels, "defaults": wg_defaults(cfg)})
+                tunnels.append(dict(t, status=wg_status(t), health=wg_health(t),
+                                    peers=[dict(p, has_key=bool(wg_secret(p["id"] + ".key"))) for p in t["peers"]]))
+            return self.send(200, {"installed": wg_installed(), "job": WG_JOB, "tunnels": tunnels, "defaults": wg_defaults(cfg),
+                                   "auto_recover": bool(cfg["wireguard"].get("auto_recover"))})
+        if path == "/api/wireguard/settings" and method == "PUT":
+            with LOCK:
+                new = dict(STATE["cfg"], wireguard=dict(STATE["cfg"]["wireguard"],
+                                                        auto_recover=bool(self.body().get("auto_recover"))))
+                save_config(new)
+                STATE["cfg"] = new
+            log("%s turned WireGuard auto-recovery %s" % (user, "on" if new["wireguard"]["auto_recover"] else "off"))
+            return self.send(200, {"ok": True})
         if path == "/api/wireguard/install" and method == "POST":
             wg_install()
             return self.send(200, {"ok": True})
@@ -4786,26 +7320,71 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/sdn/(zones|vnets)(?:/([a-z][a-z0-9]{1,7}))?(?:/(subnets|ips)(?:/([0-9a-z.-]{1,40}))?)?$", path)
         if m:
             return self.sdn_api(method, m.group(1), m.group(2), m.group(3), m.group(4), user)
+        if path == "/api/nat" and method == "GET":
+            return self.send(200, {"rules": cfg["nat"], "counters": nat_counters(), "conflicts": nat_foreign(cfg),
+                                   "ifaces": list_ifaces(), "networks": host_networks(), "ip_forward": ip_forward_on(),
+                                   "forward_accept": cfg.get("forward_accept", True)})
+        if path == "/api/dns" and method == "GET":
+            return self.send(200, {"settings": cfg["dns"], "status": dns_status(cfg), "port53": dns_port_users(),
+                                   "bridges": [x for x in host_networks() if not x["iface"].startswith("wg")],
+                                   "dnsmasq": dnsmasq_present(), "resolvers": host_resolvers(), "job": SDN_JOB})
+        if path == "/api/dns" and method == "PUT":
+            with LOCK:
+                new = dict(STATE["cfg"], dns=validate_dns(self.body(), STATE["cfg"]))
+                txn(new, user, "DNS server settings", dry_run=self.dry_run())
+            return self.send(200, {"ok": True, "status": dns_status(STATE["cfg"])})
+        if path == "/api/dns/test" and method == "POST":
+            d = self.body()
+            name = _dns_name(d.get("name"), "name")
+            st = dns_status(cfg)
+            if not st["listen"]:
+                raise ApiError("the DNS server is not running")
+            server = st["listen"][0]["ip"]
+            t0 = time.time()
+            rc, ans = dns_query(server, name)
+            if rc == 0 and not ans:
+                rc, ans = dns_query(server, name, 28)
+            return self.send(200, {"server": server, "result": DNS_RCODES.get(rc, "error %d" % rc), "answers": ans,
+                                   "ms": int((time.time() - t0) * 1000)})
+        if path == "/api/bridge-ips" and method == "GET":
+            st, persist = bridge_ips_status(cfg)
+            return self.send(200, {"entries": cfg["bridge_ips"], "status": st, "persist": persist,
+                                   "ifaces": [i for i in list_ifaces() if not i.startswith("wg")], "networks": host_networks(),
+                                   "via": self.local_ip()})
+        m = re.match(r"^/api/bridge-ips(?:/([0-9a-f]{1,16}))?$", path)
+        if m:
+            return self.bridge_ips_api(method, m.group(1), user)
+        if path == "/api/dhcp" and method == "GET":
+            wan = {x["iface"] for x in host_networks() if x["wan"]}
+            return self.send(200, {"networks": cfg["dhcp"]["networks"], "status": dhcp_status(cfg),
+                                   "bridges": [dict(x, sdn=x["iface"] in sdn_dhcp_vnets()) for x in host_networks()
+                                               if not x["iface"].startswith("wg")],
+                                   "wan": sorted(wan), "dnsmasq": dnsmasq_present(), "job": SDN_JOB,
+                                   "release": sh(["dhcp_release"])[0] != 127, "nics": guest_nics(),
+                                   "port67": dhcp_port_users(), "resolvers": host_resolvers()})
+        m = re.match(r"^/api/dhcp(?:/([0-9a-f]{1,16})(?:/(reservations|release|probe|import|export)(?:/([0-9a-f]{1,16}))?)?)?$", path)
+        if m:
+            return self.dhcp_api(method, m.group(1), m.group(2), m.group(3), user)
+        m = re.match(r"^/api/nat(?:/([0-9a-f]{1,16}))?$", path)
+        if m:
+            return self.nat_api(method, m.group(1), user)
         if path == "/api/firewall" and method == "GET":
             return self.send(200, dict(fw_state(cfg), client_ip=self.client_ip()))
         if path == "/api/firewall" and method == "PUT":
             with LOCK:
                 new = dict(STATE["cfg"], firewall=validate_fw(self.body(), STATE["cfg"]["firewall"], STATE["cfg"]))
-            fw_change(new, user)
+                fw_change(new, user, self.dry_run())
             return self.send(200, dict(fw_state(STATE["cfg"]), client_ip=self.client_ip()))
-        if path == "/api/firewall/confirm" and method == "POST":
-            fw_confirm()
-            log("%s confirmed the firewall change" % user)
-            return self.send(200, {"ok": True})
-        if path == "/api/firewall/revert" and method == "POST":
-            if FW_PENDING.get("timer"):
-                FW_PENDING["timer"].cancel()
-                old = FW_PENDING["old"]
-                cur = STATE["cfg"]["firewall"]
-                STATE["cfg"] = dict(STATE["cfg"], firewall=old)
-                apply_fw(STATE["cfg"], cur)
-                FW_PENDING.clear()
-            return self.send(200, {"ok": True})
+        if path in ("/api/firewall/confirm", "/api/firewall/revert") and method == "POST":  # older UIs
+            path = "/api/pending/firewall/" + path.rsplit("/", 1)[1]
+        if path == "/api/pending" and method == "GET":
+            return self.send(200, {"pending": pending_state()})
+        m = re.match(r"^/api/pending/([a-z_]{1,20})/(confirm|revert)$", path)
+        if m and method == "POST":
+            if m.group(2) == "confirm":
+                pending_confirm(m.group(1), user)
+                return self.send(200, {"ok": True})
+            return self.send(200, {"ok": True, "problems": pending_revert(m.group(1), user)})
         m = re.match(r"^/api/firewall/template/([\w-]{1,30})$", path)
         if m and method == "GET":
             return self.send(200, {"rules": fw_template_rules(m.group(1))})
@@ -4818,12 +7397,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/fail2ban" and method == "PUT":
             with LOCK:
                 new = dict(STATE["cfg"], fail2ban=validate_f2b(self.body(), STATE["cfg"]["fail2ban"]))
-                err = apply_f2b(new)
-                if err:
-                    raise ApiError(err, 500)
-                save_config(new)
-                STATE["cfg"] = new
-            log("%s changed fail2ban settings" % user)
+                txn(new, user, "fail2ban settings", dry_run=self.dry_run())
             return self.send(200, {"ok": True})
         m = re.match(r"^/api/fail2ban/(ban|unban|unban-all)$", path)
         if m and method == "POST":
@@ -4930,14 +7504,7 @@ class Handler(BaseHTTPRequestHandler):
                     new["allowed_hosts"] = parse_hostnames(d["allowed_hosts"])
                 if "auto_update" in d:
                     new["auto_update"] = bool(d["auto_update"])
-                changed = [k for k in NGINX_SETTINGS if k in d and bool(d[k]) != bool(new.get(k, DEFAULTS[k]))]
-                if changed:
-                    new.update({k: bool(d[k]) for k in changed})
-                    err = apply_nginx(new)  # nginx -t first; the old config stays on failure
-                    if err:
-                        raise ApiError(err, 500)
-                    log("%s changed nginx settings: %s" % (user, ", ".join("%s %s" % (k, "on" if new[k] else "off")
-                                                                            for k in changed)))
+                new.update({k: bool(d[k]) for k in NGINX_SETTINGS if k in d})
                 if "allowed_users" in d:
                     users = [u.strip() for u in _as_list(d["allowed_users"]) if u.strip()]
                     bad = [u for u in users if not re.match(r"^[\w.-]{1,64}@[\w.-]{1,64}$", u)]
@@ -4951,8 +7518,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not host_allowed(self.headers.get("Host"), new):
                     raise ApiError("this would lock you out: you opened the UI as %r, keep it in allowed hostnames"
                                    % self.headers.get("Host"))
-                save_config(new)
-                STATE["cfg"] = new
+                # nginx settings are checked with nginx -t; a changed UI allow list also updates the firewall's
+                # safety rule for the UI port
+                txn(new, user, "settings", dry_run=self.dry_run())
             log("%s changed settings: allow %s, hosts %s, users %s, auto-update %s" % (
                 user, ", ".join(new["ui_allow"]) or "anyone", ", ".join(new["allowed_hosts"]) or "-",
                 ", ".join(new.get("allowed_users", [])), "on" if new.get("auto_update") else "off"))
@@ -5047,21 +7615,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise ApiError("method not allowed", 405)
             new = dict(cfg, rules=rules)
-            err = apply_rules(new)  # atomic: on failure the old rules stay in place
-            if not err and (proxy_rules(new) or proxy_rules(cfg)):
-                err = apply_nginx(new)  # PROXY protocol rules live in nginx (old config restored on failure)
-            if not err and new["firewall"]["enabled"] and proxy_rules(new) != proxy_rules(cfg):
-                err = apply_fw(new)  # nginx's ports must be open in the host firewall
-            if err:
-                apply_rules(cfg)
-                if proxy_rules(new) or proxy_rules(cfg):
-                    apply_nginx(cfg)
-                    if new["firewall"]["enabled"]:
-                        apply_fw(cfg)
-                raise ApiError(err, 500)
-            save_config(new)
-            STATE["cfg"] = new
-            log("%s %s %s" % (user, method, rid or "new rule"))
+            # iptables, plus nginx for PROXY protocol rules and the firewall's safety ports when those change
+            txn(new, user, "%s rule %s" % (method, rid or "new"), dry_run=self.dry_run())
         return self.send(200, {"ok": True, "rules": new["rules"]})
 
 
@@ -5175,28 +7730,201 @@ class Handler(BaseHTTPRequestHandler):
                 if not EMAIL_RE.match(email):
                     raise ApiError("invalid Let's Encrypt email")
                 new["acme_email"] = email
-            err = apply_nginx(new)  # validated with nginx -t, old config restored on failure
-            if err:
-                raise ApiError(err, 500)
-            if owns_web_ports(new) != owns_web_ports(cfg):
-                err = apply_rules(new)  # take / release ports 80/443
-                if err:
-                    apply_nginx(cfg)
-                    raise ApiError(err, 500)
-            save_config(new)
-            STATE["cfg"] = new
-            log("%s %s domain %s" % (user, method, dom["domain"] if dom else did))
+            # nginx (checked with nginx -t), plus iptables / firewall when ports 80/443 are taken or released
+            txn(new, user, "%s domain %s" % (method, dom["domain"] if dom else did), dry_run=self.dry_run())
         want = bool(dom) and cert_needed(new, dom, old)
         if want:
             issue_cert(dom["id"])
         return self.send(200, {"ok": True, "cert": want})
 
+    def dhcp_api(self, method, nid, sub, rid, user):
+        if sub == "export" and method == "GET":
+            net = next((n for n in STATE["cfg"]["dhcp"]["networks"] if n["id"] == nid), None)
+            if not net:
+                raise ApiError("DHCP network not found", 404)
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            name, ctype, text = dhcp_export(net, (q.get("format") or ["csv"])[0], (q.get("leases") or ["0"])[0] == "1")
+            log("%s exported the DHCP reservations of %s (%s)" % (user, net["bridge"], name))
+            return self.send(200, text, ctype, headers=[("Content-Disposition", 'attachment; filename="%s"' % name)])
+        if sub == "import" and method == "POST":
+            try:
+                d = json.loads(self.body_raw(DHCP_IMPORT_MAX) or b"{}")
+            except ValueError:
+                raise ApiError("invalid JSON")
+            text, fmt = str(d.get("text", "")), str(d.get("format", "auto"))
+            if fmt not in IMPORT_FORMATS:
+                raise ApiError("format must be one of: %s" % ", ".join(IMPORT_FORMATS))
+            if not text.strip():
+                raise ApiError("the file is empty")
+            opts = {k: bool(d.get(k, dflt)) for k, dflt in (("only_active", True), ("keep_existing", True), ("reserve_all", False))}
+            with LOCK:
+                cfg = STATE["cfg"]
+                nets = json.loads(json.dumps(cfg["dhcp"]["networks"]))
+                idx = next((i for i, n in enumerate(nets) if n["id"] == nid), None)
+                if idx is None:
+                    raise ApiError("DHCP network not found", 404)
+                pv = import_preview(nets[idx], text, fmt, **opts)
+                if d.get("mode", "preview") != "apply":
+                    return self.send(200, pv)
+                selected = {int(x) for x in _as_list(d.get("rows", [])) if str(x).isdigit()}
+                res, added, updated = import_apply(nets[idx], pv, selected)
+                if not added and not updated:
+                    raise ApiError("nothing to import - select rows marked add or update")
+                nets[idx]["reservations"] = res
+                what = "imported %d new and %d changed DHCP reservation(s) on %s (%s)" % (added, updated, nets[idx]["bridge"], pv["format"])
+                out = txn(dict(cfg, dhcp=dict(cfg["dhcp"], networks=nets)), user, what, safety="pre-import", dry_run=self.dry_run())
+            return self.send(200, {"ok": True, "added": added, "updated": updated, "safety": out["safety"]})
+        if sub == "probe" and method == "POST":
+            net = next((n for n in STATE["cfg"]["dhcp"]["networks"] if n["id"] == nid), None)
+            if not net:
+                raise ApiError("DHCP network not found", 404)
+            offers = dhcp_probe(net["bridge"])
+            own = {x["ip"] for x in bridge_networks(net["bridge"])}
+            for o in offers:
+                o["this_host"] = o["server"] in own
+            log("%s probed for DHCP servers on %s: %s" % (user, net["bridge"], ", ".join(o["server"] for o in offers) or "none"))
+            return self.send(200, {"offers": offers})
+        with LOCK:
+            cfg = STATE["cfg"]
+            nets = json.loads(json.dumps(cfg["dhcp"]["networks"]))
+            idx = next((i for i, n in enumerate(nets) if n["id"] == nid), None) if nid else None
+            if nid and idx is None:
+                raise ApiError("DHCP network not found", 404)
+            if sub == "release" and method == "POST":
+                d = self.body()
+                dhcp_release(nets[idx], str(d.get("ip", "")).strip(), str(d.get("mac", "")).strip().lower())
+                log("%s released the DHCP lease of %s on %s" % (user, d.get("ip"), nets[idx]["bridge"]))
+                return self.send(200, {"ok": True})
+            if sub == "reservations":
+                net = nets[idx]
+                res = net["reservations"]
+                ri = next((i for i, r in enumerate(res) if r["id"] == rid), None) if rid else None
+                if rid and ri is None:
+                    raise ApiError("reservation not found", 404)
+                others = [r for r in res if r["id"] != rid]
+                if method == "POST" and not rid:
+                    r = validate_dhcp_res(self.body(), net, others)
+                    res.append(r)
+                elif method == "PUT" and rid:
+                    r = validate_dhcp_res(self.body(), net, others, rid)
+                    res[ri] = r
+                elif method == "DELETE" and rid:
+                    r = res.pop(ri)
+                else:
+                    raise ApiError("method not allowed", 405)
+                what = "%s DHCP reservation %s (%s) on %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method],
+                                                            r["ip"], r["mac"], net["bridge"])
+            elif not sub:
+                others = [n for n in nets if n["id"] != nid]
+                if method == "POST" and not nid:
+                    n = validate_dhcp_net(self.body(), others, cfg, reservations=[])
+                    nets.append(n)
+                elif method == "PUT" and nid:
+                    n = validate_dhcp_net(self.body(), others, cfg, nid, reservations=nets[idx]["reservations"])
+                    nets[idx] = n
+                elif method == "DELETE" and nid:
+                    n = nets.pop(idx)
+                else:
+                    raise ApiError("method not allowed", 405)
+                what = "%s DHCP on %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method], n["bridge"])
+            else:
+                raise ApiError("method not allowed", 405)
+            txn(dict(cfg, dhcp=dict(cfg["dhcp"], networks=nets)), user, what, dry_run=self.dry_run())
+        return self.send(200, {"ok": True})
+
+    def local_ip(self):
+        """The address this request came in on (the UI must not remove it from under itself)."""
+        try:
+            return norm_ip(self.connection.getsockname()[0])
+        except (OSError, AttributeError, IndexError):
+            return ""
+
+    def bridge_ips_api(self, method, bid, user):
+        with LOCK:
+            cfg = STATE["cfg"]
+            items = [dict(b) for b in cfg["bridge_ips"]]
+            idx = next((i for i, b in enumerate(items) if b["id"] == bid), None) if bid else None
+            if bid and idx is None:
+                raise ApiError("bridge address not found", 404)
+            old = items[idx] if idx is not None else None
+            others = [b for b in items if b["id"] != bid]
+            if method == "POST" and not bid:
+                b = validate_bridge_ip(self.body(), others, cfg)
+                items.append(b)
+            elif method == "PUT" and bid:
+                b = validate_bridge_ip(self.body(), others, cfg, bid, old=old)
+                items[idx] = b
+            elif method == "DELETE" and bid:
+                b = items.pop(idx)
+            else:
+                raise ApiError("method not allowed", 405)
+            if old and old["enabled"] and (method == "DELETE" or not b["enabled"] or b["cidr"] != old["cidr"] or b["bridge"] != old["bridge"]):
+                ip = old["cidr"].split("/")[0]
+                if ip == self.local_ip() or ip == (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]"):
+                    raise ApiError("you opened this page through %s - open it through another address first" % ip)
+                users = bridge_ip_users(cfg, ip)
+                if users:
+                    raise ApiError("%s can't be removed: %s" % (ip, users[0]))
+            new = dict(cfg, bridge_ips=items)
+            wan = {x["iface"] for x in host_networks() if x["wan"]}
+            # removing / changing an address, or anything on the WAN bridge, is kept only when confirmed in time
+            key = lambda x: (x["bridge"], x["cidr"], x["enabled"])
+            moved = method == "DELETE" or not old or key(old) != key(b)  # a new label or comment changes nothing on the host
+            risky = moved and (bool(old) or b["bridge"] in wan)
+            what = "%s bridge address %s on %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method], b["cidr"], b["bridge"])
+            res = txn(new, user, what, confirm=("bridge_ips",) if risky else (), safety="pre-change" if risky else None,
+                      dry_run=self.dry_run())
+        return self.send(200, {"ok": True, "pending": res["pending"]})
+
+    def nat_api(self, method, nid, user):
+        with LOCK:
+            cfg = STATE["cfg"]
+            rules = list(cfg["nat"])
+            idx = next((i for i, n in enumerate(rules) if n["id"] == nid), None) if nid else None
+            if nid and idx is None:
+                raise ApiError("NAT rule not found", 404)
+            others = [n for n in rules if n["id"] != nid]
+            if method == "POST" and not nid:
+                n = validate_nat(self.body(), others, cfg)
+                rules.append(n)
+            elif method == "PUT" and nid:
+                n = validate_nat(self.body(), others, cfg, nid)
+                rules[idx] = n
+            elif method == "DELETE" and nid:
+                n = rules.pop(idx)
+            else:
+                raise ApiError("method not allowed", 405)
+            new = dict(cfg, nat=rules)
+            what = "%s outbound NAT %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method],
+                                           n["name"] or n["source"])
+            try:
+                res = txn(new, user, what, confirm=("nat",) if nat_needs_confirm(cfg, new) else (), dry_run=self.dry_run())
+            except DryRun as e:  # the preview also lists other tools' SNAT rules that match the same traffic
+                e.preview["conflicts"] = [c for c in nat_foreign(new) if c["nat"] == n["id"]] if method != "DELETE" else []
+                raise
+        return self.send(200, {"ok": True, "pending": res["pending"],
+                               "conflicts": [c for c in nat_foreign(new) if c["nat"] == n["id"]] if method != "DELETE" else []})
+
     def wireguard_api(self, method, path, tid, pid, config, user):
+        with LOCK:  # validate -> apply -> save as one step: two edits at once can't overwrite each other
+            return self._wireguard_api(method, path, tid, pid, config, user)
+
+    def _wireguard_api(self, method, path, tid, pid, config, user):
         cfg = STATE["cfg"]
         tunnels = json.loads(json.dumps(cfg["wireguard"]["tunnels"]))
         t = next((x for x in tunnels if x["id"] == tid), None) if tid else None
         if tid and not t:
             raise ApiError("tunnel not found", 404)
+        forget, created = [], []  # key files to delete after success / to clean up after a failure
+
+        def save(what):
+            try:
+                wg_save(dict(cfg, wireguard=dict(cfg["wireguard"], tunnels=tunnels)), cfg, user, what, forget,
+                        dry_run=self.dry_run())
+            except (ApiError, DryRun):  # a preview leaves no new keys behind either
+                for k in created:
+                    wg_forget(k)
+                raise
         if "/peers" not in path:  # tunnel itself
             if method == "POST" and not tid:
                 if not wg_installed():
@@ -5204,22 +7932,26 @@ class Handler(BaseHTTPRequestHandler):
                 new_t = validate_wg_tunnel(self.body(), tunnels, cfg)
                 priv, new_t["public_key"] = wg_genkey()
                 wg_secret(new_t["id"] + ".key", priv)
+                created.append(new_t["id"] + ".key")
                 tunnels.append(new_t)
                 what = "created WireGuard tunnel %s" % new_t["name"]
             elif method == "PUT" and t:
                 upd = validate_wg_tunnel(dict(t, **self.body()), [x for x in tunnels if x["id"] != tid], cfg, tid)
+                net = ipaddress.ip_interface(upd["address"]).network
+                out = [p for p in t["peers"] if ipaddress.ip_interface(p["address"]).ip not in net]
+                if out:  # they would lose their VPN address (and older versions dropped the whole tunnel on restart)
+                    raise ApiError("the peers %s have addresses outside %s - keep the subnet, or remove those peers first"
+                                   % (", ".join("%s (%s)" % (p["name"], p["address"].replace("/32", "")) for p in out[:5]), net))
                 upd.update(public_key=t["public_key"], peers=t["peers"])
                 tunnels[tunnels.index(t)] = upd
                 what = "changed WireGuard tunnel %s" % upd["name"]
             elif method == "DELETE" and t:
                 tunnels.remove(t)
-                for x in [t] + t["peers"]:
-                    wg_forget(x["id"] + ".key")
-                    wg_forget(x["id"] + ".psk")
+                forget += [x["id"] + ext for x in [t] + t["peers"] for ext in (".key", ".psk")]
                 what = "deleted WireGuard tunnel %s" % t["name"]
             else:
                 raise ApiError("method not allowed", 405)
-            wg_save(dict(cfg, wireguard={"tunnels": tunnels}), cfg, user, what)
+            save(what)
             return self.send(200, {"ok": True})
         if not t:
             raise ApiError("tunnel not found", 404)
@@ -5233,32 +7965,34 @@ class Handler(BaseHTTPRequestHandler):
             fname = re.sub(r"[^A-Za-z0-9_.-]+", "-", peer["name"]).strip("-")[:30] or "peer"
             return self.send(200, conf, "text/plain", headers=[("Content-Disposition", 'attachment; filename="%s.conf"' % fname)])
         result = {"ok": True}
+        others = [x for x in tunnels if x["id"] != t["id"]]
         if method == "POST" and not pid:
-            np_ = validate_wg_peer(self.body(), t)
+            np_ = validate_wg_peer(self.body(), t, others=others)
             if np_["kind"] == "device":
                 priv, np_["public_key"] = wg_genkey()
                 wg_secret(np_["id"] + ".key", priv)
+                created.append(np_["id"] + ".key")
             if np_["psk"]:
-                rc, psk = run(["wg", "genpsk"], check_only=True)
+                rc, psk = run(["wg", "genpsk"], check_only=True, secret=True)
                 if rc == 0 and WG_KEY_RE.match(psk.strip()):
                     wg_secret(np_["id"] + ".psk", psk.strip())
+                    created.append(np_["id"] + ".psk")
             t["peers"].append(np_)
             what, peer = "added WireGuard peer %s to %s" % (np_["name"], t["name"]), np_
         elif method == "PUT" and peer:
             body = self.body()
-            upd = validate_wg_peer(dict(peer, **body), t, pid)
+            upd = validate_wg_peer(dict(peer, **body), t, pid, others=others)
             if upd["kind"] == "device":
                 upd["public_key"] = peer["public_key"]
             t["peers"][t["peers"].index(peer)] = upd
             what, peer = "changed WireGuard peer %s" % upd["name"], upd
         elif method == "DELETE" and peer:
             t["peers"].remove(peer)
-            wg_forget(peer["id"] + ".key")
-            wg_forget(peer["id"] + ".psk")
+            forget += [peer["id"] + ".key", peer["id"] + ".psk"]
             what, peer = "removed WireGuard peer %s" % peer["name"], None
         else:
             raise ApiError("method not allowed", 405)
-        wg_save(dict(cfg, wireguard={"tunnels": tunnels}), cfg, user, what)
+        save(what)
         if peer and method == "POST" and peer["kind"] == "device":
             result["config"] = wg_client_conf(t, peer)
             result["peer"] = peer["id"]
@@ -5476,8 +8210,20 @@ def cert_reloader(ctx, cert, key):
 def serve(cfg):
     apply_rules()
     apply_nginx()
-    if cfg["wireguard"]["tunnels"]:
-        err = apply_wg(cfg)
+    if cfg["wireguard"]["tunnels"]:  # running, unchanged tunnels are left alone (systemd may have started them)
+        err = apply_wg(cfg, None, "system", "startup")
+        if err:
+            log(err, "error")
+    if cfg["bridge_ips"]:  # back after a reboot even where ifupdown2 does not read interfaces.d
+        err = apply_bridge_ips(cfg, None, "system", "startup")
+        if err:
+            log(err, "error")
+    if cfg["dhcp"]["networks"] or os.path.isdir(os.path.join(CONF_DIR, "dhcp")):
+        err = apply_dhcp(cfg, None, "system", "startup")  # running, unchanged instances are left alone
+        if err:
+            log(err, "error")
+    if cfg["dns"]["enabled"] or os.path.exists(dns_conf_path()):
+        err = apply_dns(cfg, None, "system", "startup")  # a running, unchanged server is left alone
         if err:
             log(err, "error")
     if cfg["firewall"]["enabled"] and cfg["firewall"]["backend"] == "custom":
@@ -5698,7 +8444,6 @@ I18N = {
     "DNS for clients": ["DNS для клиентов", "Mijozlar uchun DNS"],
     "DNS plugin": ["DNS-плагин", "DNS plagin"],
     "DNS provider": ["DNS-провайдер", "DNS provayder"],
-    "DNS server": ["DNS-сервер", "DNS server"],
     "DNS server IP": ["IP DNS-сервера", "DNS server IP manzili"],
     "DNS server for DHCP clients": ["DNS-сервер для DHCP-клиентов", "DHCP mijozlari uchun DNS server"],
     "DNS server for DHCP clients must be an IP address": ["DNS-сервер для DHCP-клиентов должен быть IP-адресом", "DHCP mijozlari uchun DNS server IP manzil boʻlishi kerak"],
@@ -6871,7 +9616,7 @@ I18N = {
     "{0} → https://{1}:{2}. nginx is reloaded and a certificate is requested if needed.": ["{0} → https://{1}:{2}. nginx перезагружается, при необходимости запрашивается сертификат.", "{0} → https://{1}:{2}. nginx qayta yuklanadi va kerak boʻlsa sertifikat soʻraladi."],
     "{0} → https://{1}:{2}. nginx is reloaded.": ["{0} → https://{1}:{2}. nginx перезагружается.", "{0} → https://{1}:{2}. nginx qayta yuklanadi."],
     "{0}, UDP {1} (disabled).": ["{0}, UDP {1} (выключено).", "{0}, UDP {1} (oʻchirilgan)."],
-    "{0}, UDP {1}. The tunnel is (re)started; connected peers stay connected.": ["{0}, UDP {1}. Туннель (пере)запускается; подключённые узлы остаются на связи.", "{0}, UDP {1}. Tunnel (qayta) ishga tushiriladi; ulangan tugunlar ulanganicha qoladi."],
+    "{0}, UDP {1}. Only an address change restarts the tunnel; other changes are applied while it runs.": ["{0}, UDP {1}. Туннель перезапускается только при смене адреса; остальные изменения применяются на работающем туннеле.", "{0}, UDP {1}. Tunnel faqat manzil oʻzgarganda qayta ishga tushadi; boshqa oʻzgarishlar ishlab turgan tunnelda qoʻllanadi."],
     "{0}. Needs: apt install {1}": ["{0}. Требуется: apt install {1}", "{0}. Kerak: apt install {1}"],
     "{0}. The current state is saved first, so you can undo it.": ["{0}. Сначала сохраняется текущее состояние, поэтому это можно отменить.", "{0}. Avval joriy holat saqlanadi, shuning uchun buni bekor qilish mumkin."],
     "{0}: a duration like 10m, 1h, 1d (or -1 = forever for the ban time)": ["{0}: длительность вида 10m, 1h, 1d (или -1 = навсегда для времени бана)", "{0}: 10m, 1h, 1d kabi davomiylik (yoki bloklash vaqti uchun -1 = abadiy)"],
@@ -6965,6 +9710,402 @@ I18N = {
     "update nginx (no configuration workaround)": ["обновите nginx (обойти настройками нельзя)", "nginx ni yangilang (sozlamalar bilan chetlab oʻtib boʻlmaydi)"],
     "update nginx, or turn TLS session tickets off in Settings > Domains (nginx)": ["обновите nginx или выключите TLS session tickets в Настройки > Домены (nginx)", "nginx ni yangilang yoki Sozlamalar > Domenlar (nginx) da TLS session tickets ni oʻchiring"],
     "update nginx (affects domains with an HTTPS upstream)": ["обновите nginx (затрагивает домены с HTTPS-бэкендом)", "nginx ni yangilang (HTTPS upstream boʻlgan domenlarga taʼsir qiladi)"],
+    # DNS server
+    "DNS server": ["DNS-сервер", "DNS server"],
+    "A caching DNS server for guests (pvegw-dns), on the addresses of the bridges you choose. It also answers local names: the records below and the hostnames of native DHCP reservations.": ["Кэширующий DNS-сервер для гостей (pvegw-dns) на адресах выбранных мостов. Он также отвечает на локальные имена: записи ниже и имена хостов из резерваций собственного DHCP.", "Mehmonlar uchun keshlovchi DNS server (pvegw-dns), tanlangan koʻpriklar manzillarida. U mahalliy nomlarga ham javob beradi: quyidagi yozuvlar va oʻz DHCP serveri rezervlaridagi xost nomlari."],
+    "Run the DNS server": ["Запустить DNS-сервер", "DNS serverni ishga tushirish"],
+    "Listen on": ["Слушать на", "Tinglash joyi"],
+    "Upstream DNS servers": ["Вышестоящие DNS-серверы", "Yuqori DNS serverlar"],
+    "Cache size (entries)": ["Размер кэша (записей)", "Kesh hajmi (yozuvlar)"],
+    "Local domain": ["Локальный домен", "Mahalliy domen"],
+    "Answer the hostnames of native DHCP reservations": ["Отвечать на имена хостов из резерваций собственного DHCP", "Oʻz DHCP serveri rezervlaridagi xost nomlariga javob berish"],
+    "Conditional forwarding (one per line: domain = server, server)": ["Условная переадресация (по одной в строке: домен = сервер, сервер)", "Shartli yoʻnaltirish (har qatorda bittadan: domen = server, server)"],
+    "Local records (one per line: name address)": ["Локальные записи (по одной в строке: имя адрес)", "Mahalliy yozuvlar (har qatorda bittadan: nom manzil)"],
+    "Redirect guests' DNS to this server on": ["Перенаправлять DNS гостей на этот сервер на", "Mehmonlarning DNS soʻrovlarini shu serverga yoʻnaltirish:"],
+    "Guests on these bridges that ask another DNS server (8.8.8.8, the provider's) get the answer from this one instead.": ["Гости на этих мостах, которые обращаются к другому DNS-серверу (8.8.8.8, серверу провайдера), получат ответ от этого.", "Bu koʻpriklardagi boshqa DNS serverga (8.8.8.8, provayderniki) murojaat qilgan mehmonlar javobni shu serverdan oladi."],
+    "Log every query (for troubleshooting, in Debug)": ["Записывать каждый запрос в журнал (для диагностики, в Отладке)", "Har bir soʻrovni jurnalga yozish (nosozliklarni aniqlash uchun, Debug’da)"],
+    "Allow on the WAN interface (only behind a firewall: an open resolver is abused for attacks)": ["Разрешить на WAN-интерфейсе (только за файрволом: открытый резолвер используют для атак)", "WAN interfeysida ruxsat berish (faqat fayrvol ortida: ochiq resolver hujumlar uchun ishlatiladi)"],
+    "name to look up, e.g. web.lan": ["имя для проверки, например web.lan", "tekshiriladigan nom, masalan web.lan"],
+    "Look up": ["Проверить", "Tekshirish"],
+    "use this host's DNS server": ["использовать DNS-сервер этого хоста", "shu xostning DNS serverini ishlatish"],
+    "no bridge with an IPv4 address": ["нет мостов с IPv4-адресом", "IPv4 manzilli koʻprik yoʻq"],
+    "The DNS server is not running": ["DNS-сервер не работает", "DNS server ishlamayapti"],
+    "The DNS server can not start while it does - stop it first.": ["Пока это так, DNS-сервер не запустится - сначала остановите его.", "Shunday ekan, DNS server ishga tushmaydi - avval uni toʻxtating."],
+    "{0} listens on port 53 on all addresses": ["{0} слушает порт 53 на всех адресах", "{0} barcha manzillarda 53-portni tinglaydi"],
+    "Apply the DNS server settings?": ["Применить настройки DNS-сервера?", "DNS server sozlamalarini qoʻllaysizmi?"],
+    "Turn the DNS server off?": ["Выключить DNS-сервер?", "DNS serverni oʻchirasizmi?"],
+    "DNS server settings": ["настройки DNS-сервера", "DNS server sozlamalari"],
+    "DNS server settings must be an object": ["настройки DNS-сервера должны быть объектом", "DNS server sozlamalari obyekt boʻlishi kerak"],
+    "invalid interface name {0}": ["неверное имя интерфейса {0}", "notoʻgʻri interfeys nomi {0}"],
+    "DNS redirect on {0} needs the DNS server to listen on {1} too": ["для перенаправления DNS на {0} DNS-сервер должен слушать и на {1}", "{0} da DNS yoʻnaltirish uchun DNS server {1} da ham tinglashi kerak"],
+    "cache size must be a number": ["размер кэша должен быть числом", "kesh hajmi raqam boʻlishi kerak"],
+    "cache size must be 0-10000 entries": ["размер кэша должен быть 0-10000 записей", "kesh hajmi 0-10000 yozuv boʻlishi kerak"],
+    "a conditional forward must be an object": ["условная переадресация должна быть объектом", "shartli yoʻnaltirish obyekt boʻlishi kerak"],
+    "conditional forward {0}: give at least one server": ["условная переадресация {0}: укажите хотя бы один сервер", "{0} shartli yoʻnaltirishi: kamida bitta server kiriting"],
+    "conditional forward {0} is listed twice": ["условная переадресация {0} указана дважды", "{0} shartli yoʻnaltirishi ikki marta koʻrsatilgan"],
+    "a host record must be an object": ["запись хоста должна быть объектом", "xost yozuvi obyekt boʻlishi kerak"],
+    "host record {0}: {1} is not an IP address": ["запись хоста {0}: {1} - не IP-адрес", "{0} xost yozuvi: {1} IP manzil emas"],
+    "choose at least one bridge the DNS server listens on": ["выберите хотя бы один мост, на котором слушает DNS-сервер", "DNS server tinglaydigan kamida bitta koʻprikni tanlang"],
+    "bridge {0} has no IPv4 address to listen on": ["у моста {0} нет IPv4-адреса, на котором можно слушать", "{0} koʻprigida tinglash uchun IPv4 manzil yoʻq"],
+    "{0} is the WAN interface - a DNS server there answers the internet (open resolver, used for attacks); tick \"Allow on the WAN interface\" only if a firewall limits it": ["{0} - WAN-интерфейс: DNS-сервер там отвечает всему интернету (открытый резолвер, его используют для атак); отметьте «Разрешить на WAN-интерфейсе», только если доступ ограничен файрволом", "{0} - WAN interfeysi: u yerdagi DNS server butun internetga javob beradi (ochiq resolver, hujumlar uchun ishlatiladi); faqat fayrvol cheklasa «WAN interfeysida ruxsat berish»ni belgilang"],
+    "{0} is this DNS server itself - it would ask itself in a loop": ["{0} - это сам DNS-сервер: он будет спрашивать сам себя по кругу", "{0} - bu DNS serverning oʻzi: u oʻziga aylana boʻylab murojaat qiladi"],
+    "{0}: {1} is not an IP address (optionally with #port, e.g. 10.0.0.53#5353)": ["{0}: {1} - не IP-адрес (можно с #портом, например 10.0.0.53#5353)", "{0}: {1} IP manzil emas (#port bilan boʻlishi mumkin, masalan 10.0.0.53#5353)"],
+    "{0}: invalid port in {1}": ["{0}: неверный порт в {1}", "{0}: {1} da notoʻgʻri port"],
+    "{0}: {1} is not a valid DNS name": ["{0}: {1} - неверное DNS-имя", "{0}: {1} notoʻgʻri DNS nomi"],
+    "upstream": ["вышестоящий сервер", "yuqori server"],
+    "local domain": ["локальный домен", "mahalliy domen"],
+    "conditional forward": ["условная переадресация", "shartli yoʻnaltirish"],
+    "conditional forward {0}": ["условная переадресация {0}", "{0} shartli yoʻnaltirishi"],
+    "host record": ["запись хоста", "xost yozuvi"],
+    "the DNS server is not running": ["DNS-сервер не работает", "DNS server ishlamayapti"],
+    "no answer from {0}: {1}": ["нет ответа от {0}: {1}", "{0} dan javob yoʻq: {1}"],
+    "invalid answer from {0}": ["неверный ответ от {0}", "{0} dan notoʻgʻri javob"],
+    "server failure": ["сбой сервера", "server xatosi"],
+    "no such name": ["нет такого имени", "bunday nom yoʻq"],
+    "error {0}": ["ошибка {0}", "xato {0}"],
+    "{0} listens on port 53 on all addresses - stop it, or make it listen on specific addresses (for systemd-resolved its stub on 127.0.0.53 is fine)": ["{0} слушает порт 53 на всех адресах - остановите его или настройте на конкретные адреса (для systemd-resolved его заглушка на 127.0.0.53 не мешает)", "{0} barcha manzillarda 53-portni tinglaydi - uni toʻxtating yoki aniq manzillarda tinglashga sozlang (systemd-resolved’ning 127.0.0.53 dagi stub’i xalaqit bermaydi)"],
+    "{0} already answers DNS on {1} - stop it first": ["{0} уже отвечает на DNS на {1} - сначала остановите его", "{0} allaqachon {1} da DNS’ga javob bermoqda - avval uni toʻxtating"],
+    "the DNS server did not start ({0})": ["DNS-сервер не запустился ({0})", "DNS server ishga tushmadi ({0})"],
+    "the DNS server did not start ({0}): {1}": ["DNS-сервер не запустился ({0}): {1}", "DNS server ishga tushmadi ({0}): {1}"],
+    "the instance is {0} - see Debug > DNS server; journal: {1}": ["экземпляр в состоянии {0} - см. Отладка > DNS-сервер; журнал: {1}", "nusxa holati: {0} - Debug > DNS server ga qarang; jurnal: {1}"],
+    "none of {0} has an IPv4 address - guests can't reach it": ["ни у одного из {0} нет IPv4-адреса - гости не могут до него достучаться", "{0} ning hech birida IPv4 manzil yoʻq - mehmonlar unga ulana olmaydi"],
+    "answers on {0}; proxmox.com -> {1}": ["отвечает на {0}; proxmox.com -> {1}", "{0} da javob beradi; proxmox.com -> {1}"],
+    "answers on {0}, but proxmox.com gives: {1} - check the upstream servers": ["отвечает на {0}, но для proxmox.com: {1} - проверьте вышестоящие серверы", "{0} da javob beradi, lekin proxmox.com uchun: {1} - yuqori serverlarni tekshiring"],
+    "running, but {0} - check the firewall and the listen addresses": ["работает, но {0} - проверьте файрвол и адреса, на которых он слушает", "ishlayapti, lekin {0} - fayrvol va tinglash manzillarini tekshiring"],
+    "DNS server: port 53": ["DNS-сервер: порт 53", "DNS server: 53-port"],
+    # Extra bridge addresses
+    "Bridge addresses": ["Адреса мостов", "Koʻprik manzillari"],
+    "+ Address": ["+ Адрес", "+ Manzil"],
+    "Extra IPv4 addresses on existing bridges - for example a second guest network on vmbr1 or another public IP on vmbr0. Only that address is added or removed; networking is never restarted and /etc/network/interfaces is not edited.": ["Дополнительные IPv4-адреса на существующих мостах - например, вторая сеть гостей на vmbr1 или ещё один публичный IP на vmbr0. Добавляется или удаляется только этот адрес; сеть не перезапускается, /etc/network/interfaces не редактируется.", "Mavjud koʻpriklardagi qoʻshimcha IPv4 manzillar - masalan, vmbr1 da ikkinchi mehmon tarmogʻi yoki vmbr0 da yana bir ommaviy IP. Faqat shu manzil qoʻshiladi yoki olib tashlanadi; tarmoq qayta ishga tushirilmaydi va /etc/network/interfaces tahrirlanmaydi."],
+    "Bridge address": ["Адрес моста", "Koʻprik manzili"],
+    "New bridge address": ["Новый адрес моста", "Yangi koʻprik manzili"],
+    "Edit bridge address": ["Изменить адрес моста", "Koʻprik manzilini tahrirlash"],
+    "Address / prefix length": ["Адрес / длина префикса", "Manzil / prefiks uzunligi"],
+    "optional, e.g. lab network": ["необязательно, например lab network", "ixtiyoriy, masalan lab network"],
+    "Add even if another device answers for this address (ARP)": ["Добавить, даже если другое устройство отвечает на этот адрес (ARP)", "Boshqa qurilma bu manzilga javob bersa ham qoʻshish (ARP)"],
+    "Removing or changing an address, or adding one on the WAN bridge, must be confirmed within 60 s, or it is reverted.": ["Удаление или изменение адреса, а также добавление адреса на WAN-мост нужно подтвердить за 60 с, иначе оно будет отменено.", "Manzilni olib tashlash yoki oʻzgartirish, shuningdek WAN koʻprigiga manzil qoʻshishni 60 soniya ichida tasdiqlash kerak, aks holda u bekor qilinadi."],
+    "Apply the bridge address?": ["Применить адрес моста?", "Koʻprik manzilini qoʻllaysizmi?"],
+    "Remove this address from the bridge?": ["Убрать этот адрес с моста?", "Bu manzilni koʻprikdan olib tashlaysizmi?"],
+    "It takes effect now. Confirm within 60 s, or the previous addresses come back.": ["Изменение вступает в силу сразу. Подтвердите его за 60 с, иначе вернутся прежние адреса.", "Oʻzgarish darhol kuchga kiradi. Uni 60 soniya ichida tasdiqlang, aks holda oldingi manzillar qaytadi."],
+    "The new bridge addresses are active.": ["Новые адреса мостов активны.", "Yangi koʻprik manzillari faol."],
+    "Not written to {0}": ["Не записано в {0}", "{0} ga yozilmadi"],
+    "missing": ["отсутствует", "yoʻq"],
+    "in use": ["используется", "ishlatilmoqda"],
+    "this page": ["эта страница", "shu sahifa"],
+    "you opened this page through this address": ["вы открыли эту страницу через этот адрес", "bu sahifani shu manzil orqali ochgansiz"],
+    "kept after reboot": ["сохранится после перезагрузки", "qayta yuklashdan keyin saqlanadi"],
+    "not in ifquery": ["нет в ifquery", "ifquery da yoʻq"],
+    "listed by ifquery": ["есть в выводе ifquery", "ifquery roʻyxatida bor"],
+    "not listed by ifquery - pve-gateway re-adds it at start": ["нет в выводе ifquery - pve-gateway добавляет его при запуске", "ifquery roʻyxatida yoʻq - pve-gateway uni ishga tushganda qayta qoʻshadi"],
+    "bridge address must be an object": ["адрес моста должен быть объектом", "koʻprik manzili obyekt boʻlishi kerak"],
+    "bridge address not found": ["адрес моста не найден", "koʻprik manzili topilmadi"],
+    "choose the bridge, e.g. vmbr1": ["выберите мост, например vmbr1", "koʻprikni tanlang, masalan vmbr1"],
+    "address must look like 10.10.20.1/24 (address/prefix length)": ["адрес должен выглядеть как 10.10.20.1/24 (адрес/длина префикса)", "manzil 10.10.20.1/24 koʻrinishida boʻlishi kerak (manzil/prefiks uzunligi)"],
+    "give the prefix length too, e.g. 10.10.20.1/24": ["укажите и длину префикса, например 10.10.20.1/24", "prefiks uzunligini ham kiriting, masalan 10.10.20.1/24"],
+    "{0} is not usable as a host address": ["{0} нельзя использовать как адрес хоста", "{0} ni xost manzili sifatida ishlatib boʻlmaydi"],
+    "{0} is the network or broadcast address of {1}": ["{0} - адрес сети или широковещательный адрес {1}", "{0} - {1} ning tarmoq yoki broadcast manzili"],
+    "{0} is already added (on {1})": ["{0} уже добавлен (на {1})", "{0} allaqachon qoʻshilgan ({1} da)"],
+    "{0} is already an address of {1}": ["{0} уже является адресом {1}", "{0} allaqachon {1} manzili"],
+    "{0} overlaps {1} on {2} - use another network (two interfaces with one network break routing)": ["{0} пересекается с {1} на {2} - возьмите другую сеть (одна сеть на двух интерфейсах ломает маршрутизацию)", "{0} {2} dagi {1} bilan kesishadi - boshqa tarmoq oling (ikki interfeysda bitta tarmoq marshrutlashni buzadi)"],
+    "{0} is already used by {1} on {2} - tick \"Add even if another device answers\" only if that device is gone": ["{0} уже использует {1} на {2} - отметьте «Добавить, даже если другое устройство отвечает», только если этого устройства больше нет", "{0} ni {2} da allaqachon {1} ishlatmoqda - «Boshqa qurilma javob bersa ham qoʻshish»ni faqat u qurilma endi yoʻq boʻlsa belgilang"],
+    "you opened this page through {0} - open it through another address first": ["вы открыли эту страницу через {0} - сначала откройте её через другой адрес", "bu sahifani {0} orqali ochgansiz - avval uni boshqa manzil orqali oching"],
+    "{0} can't be removed: {1}": ["{0} нельзя убрать: {1}", "{0} ni olib tashlab boʻlmaydi: {1}"],
+    "it is the gateway of DHCP on {0} - change that first": ["это шлюз DHCP на {0} - сначала измените его", "bu {0} dagi DHCP shlyuzi - avval uni oʻzgartiring"],
+    "outbound NAT {0} uses it as SNAT address - change that first": ["исходящий NAT {0} использует его как адрес SNAT - сначала измените его", "{0} chiquvchi NAT uni SNAT manzili sifatida ishlatadi - avval uni oʻzgartiring"],
+    "cannot add {0} to {1}: {2}": ["не удалось добавить {0} на {1}: {2}", "{0} ni {1} ga qoʻshib boʻlmadi: {2}"],
+    "cannot remove {0} from {1}: {2}": ["не удалось убрать {0} с {1}: {2}", "{0} ni {1} dan olib tashlab boʻlmadi: {2}"],
+    "{0} exists and was not written by pve-gateway - move it away first": ["{0} существует и записан не pve-gateway - сначала перенесите его", "{0} mavjud va uni pve-gateway yozmagan - avval uni boshqa joyga koʻchiring"],
+    "not on the bridge after the apply: {0}": ["после применения нет на мосту: {0}", "qoʻllangandan keyin koʻprikda yoʻq: {0}"],
+    "ifupdown2 is not installed - pve-gateway re-adds the addresses when it starts": ["ifupdown2 не установлен - pve-gateway добавляет адреса при запуске", "ifupdown2 oʻrnatilmagan - pve-gateway manzillarni ishga tushganda qoʻshadi"],
+    "/etc/network/interfaces does not include interfaces.d - add this line at the end: source /etc/network/interfaces.d/*": ["/etc/network/interfaces не подключает interfaces.d - добавьте в конец строку: source /etc/network/interfaces.d/*", "/etc/network/interfaces interfaces.d ni ulamaydi - oxiriga shu qatorni qoʻshing: source /etc/network/interfaces.d/*"],
+    "bridge address {0} on {1}": ["адрес моста {0} на {1}", "{1} dagi {0} koʻprik manzili"],
+    "missing on the bridge - the watchdog adds it back within 5 minutes; if it keeps disappearing, check the bridge in Proxmox (System > Network)": ["отсутствует на мосту - watchdog вернёт его в течение 5 минут; если он пропадает снова, проверьте мост в Proxmox (Система > Сеть)", "koʻprikda yoʻq - watchdog uni 5 daqiqa ichida qaytaradi; yana yoʻqolsa, koʻprikni Proxmox’da tekshiring (System > Network)"],
+    "active, but ifquery {0} does not list it - ifupdown2 did not merge {1}; pve-gateway still adds it at every start": ["активен, но ifquery {0} его не показывает - ifupdown2 не объединил {1}; pve-gateway всё равно добавляет его при каждом запуске", "faol, lekin ifquery {0} uni koʻrsatmaydi - ifupdown2 {1} ni birlashtirmadi; pve-gateway baribir uni har safar ishga tushganda qoʻshadi"],
+    "active; {0}": ["активен; {0}", "faol; {0}"],
+    "active and in {0}": ["активен и записан в {0}", "faol va {0} da bor"],
+    # Native DHCP
+    "Native DHCP": ["Собственный DHCP", "Oʻz DHCP serveri"],
+    "Native DHCP (settings and reservations)": ["Собственный DHCP (настройки и резервации)", "Oʻz DHCP serveri (sozlamalar va rezervlar)"],
+    "+ DHCP on a bridge": ["+ DHCP на мосту", "+ Koʻprikda DHCP"],
+    "DHCP on a bridge": ["DHCP на мосту", "Koʻprikda DHCP"],
+    "DHCP on {0}": ["DHCP на {0}", "{0} da DHCP"],
+    "DHCP for guests on an ordinary Linux bridge, without SDN: pve-gateway runs one dnsmasq per bridge (pvegw-dhcp@<bridge>, DHCP only). A reservation always gives a guest's MAC address the same IP.": ["DHCP для гостей на обычном Linux-мосту, без SDN: pve-gateway запускает отдельный dnsmasq на каждый мост (pvegw-dhcp@<мост>, только DHCP). Резервация всегда выдаёт MAC-адресу гостя один и тот же IP.", "SDN’siz oddiy Linux koʻprigidagi mehmonlar uchun DHCP: pve-gateway har bir koʻprik uchun alohida dnsmasq ishga tushiradi (pvegw-dhcp@<koʻprik>, faqat DHCP). Rezerv mehmonning MAC manziliga doim bir xil IP beradi."],
+    "Bridge": ["Мост", "Koʻprik"],
+    "Range start": ["Начало диапазона", "Diapazon boshi"],
+    "Range end": ["Конец диапазона", "Diapazon oxiri"],
+    "Gateway for clients": ["Шлюз для клиентов", "Mijozlar uchun shlyuz"],
+    "the bridge's address": ["адрес моста", "koʻprik manzili"],
+    "DNS servers for clients": ["DNS-серверы для клиентов", "Mijozlar uchun DNS serverlar"],
+    "Lease time": ["Время аренды", "Ijara muddati"],
+    "optional, e.g. lan": ["необязательно, например lan", "ixtiyoriy, masalan lan"],
+    "Excluded addresses (one address or range a-b per line)": ["Исключённые адреса (адрес или диапазон a-b, по одному в строке)", "Chiqarib tashlangan manzillar (har qatorda bitta manzil yoki a-b diapazon)"],
+    "Only guests with a reservation get an address": ["Адрес получают только гости с резервацией", "Faqat rezervi bor mehmonlar manzil oladi"],
+    "Allow on the WAN interface (this would answer DHCP requests from the provider's network)": ["Разрешить на WAN-интерфейсе (будут обслуживаться DHCP-запросы из сети провайдера)", "WAN interfeysida ruxsat berish (provayder tarmogʻidan kelgan DHCP soʻrovlariga javob beriladi)"],
+    "Another DHCP server on the same network (a router VM, the provider's box) would hand out addresses too - use Check for other DHCP servers after saving.": ["Другой DHCP-сервер в той же сети (VM-роутер, устройство провайдера) тоже будет раздавать адреса - после сохранения используйте «Найти другие DHCP-серверы».", "Shu tarmoqdagi boshqa DHCP server (router VM, provayder qurilmasi) ham manzil tarqatadi - saqlagandan keyin «Boshqa DHCP serverlarni tekshirish»dan foydalaning."],
+    "Reservation": ["Резервация", "Rezerv"],
+    "New reservation · {0}": ["Новая резервация · {0}", "Yangi rezerv · {0}"],
+    "Edit reservation · {0}": ["Изменить резервацию · {0}", "Rezervni tahrirlash · {0}"],
+    "Hostname": ["Имя хоста", "Xost nomi"],
+    "optional, e.g. web-01": ["необязательно, например web-01", "ixtiyoriy, masalan web-01"],
+    "optional, shown here only": ["необязательно, показывается только здесь", "ixtiyoriy, faqat shu yerda koʻrinadi"],
+    "no guest on this bridge - type the MAC": ["на этом мосту нет гостей - введите MAC", "bu koʻprikda mehmon yoʻq - MAC ni kiriting"],
+    "The guest's own hostname is not changed. A running guest gets the new address when it renews its lease (or after a restart).": ["Имя хоста внутри гостя не меняется. Работающий гость получит новый адрес при продлении аренды (или после перезапуска).", "Mehmonning oʻz xost nomi oʻzgarmaydi. Ishlayotgan mehmon yangi manzilni ijarani yangilaganda (yoki qayta ishga tushganda) oladi."],
+    "search IP, MAC, hostname, VM": ["поиск: IP, MAC, имя хоста, VM", "qidiruv: IP, MAC, xost nomi, VM"],
+    "Expires": ["Истекает", "Tugaydi"],
+    "lease": ["аренда", "ijara"],
+    "expired": ["истекла", "muddati oʻtgan"],
+    "now {0}": ["сейчас {0}", "hozir {0}"],
+    "the guest still uses its old lease until it renews": ["гость использует старую аренду, пока не продлит её", "mehmon ijarani yangilamaguncha eski manzilni ishlatadi"],
+    "Reserve": ["Зарезервировать", "Rezervlash"],
+    "Release": ["Освободить", "Boʻshatish"],
+    "Released": ["Освобождено", "Boʻshatildi"],
+    "reserved MACs only": ["только зарезервированные MAC", "faqat rezervlangan MAC"],
+    "{0} / {1} leased": ["выдано {0} из {1}", "{1} tadan {0} tasi berilgan"],
+    "Check for other DHCP servers": ["Найти другие DHCP-серверы", "Boshqa DHCP serverlarni tekshirish"],
+    "Check for other DHCP servers on {0}?": ["Найти другие DHCP-серверы на {0}?", "{0} da boshqa DHCP serverlarni tekshirasizmi?"],
+    "Sends one DHCP request from this host on the bridge and lists every server that answers, pve-gateway included. Takes 3 seconds; nothing is changed.": ["Отправляет с этого хоста один DHCP-запрос в мост и показывает все ответившие серверы, включая pve-gateway. Занимает 3 секунды; ничего не меняется.", "Bu xostdan koʻprikka bitta DHCP soʻrovi yuboradi va javob bergan barcha serverlarni, jumladan pve-gateway’ni koʻrsatadi. 3 soniya davom etadi; hech narsa oʻzgarmaydi."],
+    "Check": ["Проверить", "Tekshirish"],
+    "Checking…": ["Проверка…", "Tekshirilmoqda…"],
+    "No DHCP server answered.": ["Ни один DHCP-сервер не ответил.", "Hech bir DHCP server javob bermadi."],
+    "{0} (another server!)": ["{0} (другой сервер!)", "{0} (boshqa server!)"],
+    "offered {0}": ["предложил {0}", "{0} ni taklif qildi"],
+    "No leases or reservations yet.": ["Аренд и резерваций пока нет.", "Hozircha ijara va rezervlar yoʻq."],
+    "Apply the DHCP change?": ["Применить изменение DHCP?", "DHCP oʻzgarishini qoʻllaysizmi?"],
+    "Save DHCP on {0}?": ["Сохранить DHCP на {0}?", "{0} dagi DHCP ni saqlaysizmi?"],
+    "Start DHCP on {0}?": ["Запустить DHCP на {0}?", "{0} da DHCP ni ishga tushirasizmi?"],
+    "Stop DHCP on {0} and delete its settings?": ["Остановить DHCP на {0} и удалить его настройки?", "{0} dagi DHCP ni toʻxtatib, sozlamalarini oʻchirasizmi?"],
+    "Delete the reservation of {0}?": ["Удалить резервацию {0}?", "{0} rezervini oʻchirasizmi?"],
+    "Release the lease of {0}?": ["Освободить аренду {0}?", "{0} ijarasini boʻshatasizmi?"],
+    "The address is only freed on the server: the guest keeps using it until it renews. Use it for devices that are gone.": ["Адрес освобождается только на сервере: гость пользуется им, пока не продлит аренду. Подходит для устройств, которых уже нет.", "Manzil faqat serverda boʻshatiladi: mehmon ijarani yangilamaguncha undan foydalanishda davom etadi. Endi yoʻq qurilmalar uchun ishlating."],
+    "Runs: apt-get install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).": ["Выполняет: apt-get install dnsmasq (стандартная служба dnsmasq отключается; pve-gateway запускает отдельный экземпляр на каждый мост).", "Bajaradi: apt-get install dnsmasq (standart dnsmasq xizmati oʻchiriladi; pve-gateway har bir koʻprik uchun alohida nusxa ishga tushiradi)."],
+    "Click Install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).": ["Нажмите «Установить dnsmasq» (стандартная служба dnsmasq отключается; pve-gateway запускает отдельный экземпляр на каждый мост).", "«dnsmasq ni oʻrnatish»ni bosing (standart dnsmasq xizmati oʻchiriladi; pve-gateway har bir koʻprik uchun alohida nusxa ishga tushiradi)."],
+    "{0} listens on UDP 67 on all interfaces": ["{0} слушает UDP 67 на всех интерфейсах", "{0} barcha interfeyslarda UDP 67 ni tinglaydi"],
+    "Native DHCP can not start while it does - stop it first.": ["Пока это так, собственный DHCP не запустится - сначала остановите его.", "Shunday ekan, oʻz DHCP serveri ishga tushmaydi - avval uni toʻxtating."],
+    "DHCP network must be an object": ["сеть DHCP должна быть объектом", "DHCP tarmogʻi obyekt boʻlishi kerak"],
+    "DHCP network not found": ["сеть DHCP не найдена", "DHCP tarmogʻi topilmadi"],
+    "reservation must be an object": ["резервация должна быть объектом", "rezerv obyekt boʻlishi kerak"],
+    "reservation not found": ["резервация не найдена", "rezerv topilmadi"],
+    "reservation {0}: {1} - move or delete it first": ["резервация {0}: {1} - сначала перенесите или удалите её", "{0} rezervi: {1} - avval uni koʻchiring yoki oʻchiring"],
+    "MAC address must look like bc:24:11:12:34:56": ["MAC-адрес должен выглядеть как bc:24:11:12:34:56", "MAC manzil bc:24:11:12:34:56 koʻrinishida boʻlishi kerak"],
+    "{0} is a multicast MAC address, not a network card": ["{0} - групповой (multicast) MAC-адрес, а не сетевая карта", "{0} multicast MAC manzil, tarmoq kartasi emas"],
+    "{0} is not a usable address in {1}": ["{0} нельзя использовать в {1}", "{0} ni {1} da ishlatib boʻlmaydi"],
+    "hostname: letters, digits and - only (one label, max 63), e.g. web-01": ["имя хоста: только буквы, цифры и - (одна метка, не больше 63), например web-01", "xost nomi: faqat harflar, raqamlar va - (bitta yorliq, koʻpi bilan 63), masalan web-01"],
+    "VM / CT ID must be a number like 100": ["ID VM / CT должен быть числом, например 100", "VM / CT ID raqam boʻlishi kerak, masalan 100"],
+    "network device must look like net0": ["сетевое устройство должно выглядеть как net0", "tarmoq qurilmasi net0 koʻrinishida boʻlishi kerak"],
+    "{0} is the gateway address": ["{0} - адрес шлюза", "{0} shlyuz manzili"],
+    "{0} is the address of {1} itself": ["{0} - адрес самого {1}", "{0} - {1} ning oʻz manzili"],
+    "{0} is already reserved for {1}": ["{0} уже зарезервирован за {1}", "{0} allaqachon {1} uchun rezervlangan"],
+    "MAC {0} already has a reservation ({1}, {2})": ["у MAC {0} уже есть резервация ({1}, {2})", "MAC {0} da allaqachon rezerv bor ({1}, {2})"],
+    "hostname {0} is already used by {1}": ["имя хоста {0} уже использует {1}", "{0} xost nomini allaqachon {1} ishlatmoqda"],
+    "choose the bridge the guests are on, e.g. vmbr1": ["выберите мост, на котором находятся гости, например vmbr1", "mehmonlar ulangan koʻprikni tanlang, masalan vmbr1"],
+    "the range must go from the lower to the higher address": ["диапазон должен идти от меньшего адреса к большему", "diapazon kichik manzildan kattasiga borishi kerak"],
+    "the range is too large (max 65536 addresses)": ["диапазон слишком большой (не больше 65536 адресов)", "diapazon juda katta (koʻpi bilan 65536 manzil)"],
+    "bridge {0} has no IPv4 address - give it one in Proxmox (System > Network) first": ["у моста {0} нет IPv4-адреса - сначала задайте его в Proxmox (Система > Сеть)", "{0} koʻprigida IPv4 manzil yoʻq - avval uni Proxmox’da bering (System > Network)"],
+    "the range {0}-{1} is not inside a subnet of {2} ({3})": ["диапазон {0}-{1} не входит в подсеть {2} ({3})", "{0}-{1} diapazoni {2} quyi tarmogʻiga kirmaydi ({3})"],
+    "the range {0}-{1} is not inside {2}": ["диапазон {0}-{1} не входит в {2}", "{0}-{1} diapazoni {2} ga kirmaydi"],
+    "subnet {0} is too small for DHCP": ["подсеть {0} слишком мала для DHCP", "{0} quyi tarmogʻi DHCP uchun juda kichik"],
+    "exclusion {0} must be an address or a range a-b inside {1}": ["исключение {0} должно быть адресом или диапазоном a-b внутри {1}", "{0} istisnosi {1} ichidagi manzil yoki a-b diapazon boʻlishi kerak"],
+    "the range includes the network or broadcast address of {0}": ["диапазон включает адрес сети или широковещательный адрес {0}", "diapazon {0} ning tarmoq yoki broadcast manzilini oʻz ichiga oladi"],
+    "gateway {0} is not in {1}": ["шлюз {0} не входит в {1}", "{0} shlyuzi {1} ga kirmaydi"],
+    "lease time like 30m, 12h, 7d or infinite (at least 2m)": ["время аренды вида 30m, 12h, 7d или infinite (не меньше 2m)", "ijara muddati 30m, 12h, 7d yoki infinite koʻrinishida (kamida 2m)"],
+    "the range includes {0}, {1} - start after it or add it to the exclusions": ["диапазон включает {0} ({1}) - начните после него или добавьте его в исключения", "diapazon {0} ni ({1}) oʻz ichiga oladi - undan keyin boshlang yoki istisnolarga qoʻshing"],
+    "the address of {0}": ["адрес {0}", "{0} manzili"],
+    "the exclusions leave no address in the range": ["после исключений в диапазоне не осталось адресов", "istisnolardan keyin diapazonda manzil qolmadi"],
+    "{0} is the WAN interface (default route) - DHCP there would answer the provider's network; tick \"Allow on the WAN interface\" only if you are sure": ["{0} - WAN-интерфейс (маршрут по умолчанию): DHCP там будет отвечать сети провайдера; отметьте «Разрешить на WAN-интерфейсе», только если вы уверены", "{0} - WAN interfeysi (standart marshrut): u yerdagi DHCP provayder tarmogʻiga javob beradi; faqat ishonchingiz komil boʻlsa «WAN interfeysida ruxsat berish»ni belgilang"],
+    "{0} is an SDN VNet with Proxmox DHCP - manage its DHCP on the SDN part of this tab": ["{0} - VNet SDN с DHCP от Proxmox: управляйте его DHCP в разделе SDN на этой вкладке", "{0} - Proxmox DHCP’li SDN VNet: uning DHCP’sini shu yorliqning SDN qismida boshqaring"],
+    "{0} already has a DHCP network ({1}-{2}) - edit that one": ["на {0} уже есть сеть DHCP ({1}-{2}) - измените её", "{0} da allaqachon DHCP tarmogʻi bor ({1}-{2}) - oʻshani tahrirlang"],
+    "dnsmasq is not installed - click Install dnsmasq on the Network tab (or run: apt install dnsmasq && systemctl disable --now dnsmasq)": ["dnsmasq не установлен - нажмите «Установить dnsmasq» на вкладке Сеть (или выполните: apt install dnsmasq && systemctl disable --now dnsmasq)", "dnsmasq oʻrnatilmagan - Tarmoq yorligʻida «dnsmasq ni oʻrnatish»ni bosing (yoki bajaring: apt install dnsmasq && systemctl disable --now dnsmasq)"],
+    "{0} listens on UDP port 67 on all interfaces - stop it (systemctl disable --now {1}) or bind it to one interface first": ["{0} слушает UDP-порт 67 на всех интерфейсах - остановите его (systemctl disable --now {1}) или сначала привяжите к одному интерфейсу", "{0} barcha interfeyslarda UDP 67-portni tinglaydi - uni toʻxtating (systemctl disable --now {1}) yoki avval bitta interfeysga bogʻlang"],
+    "{0} already serves DHCP on {1} - stop it first": ["{0} уже раздаёт DHCP на {1} - сначала остановите его", "{0} allaqachon {1} da DHCP tarqatmoqda - avval uni toʻxtating"],
+    "DHCP on {0} did not start ({1})": ["DHCP на {0} не запустился ({1})", "{0} da DHCP ishga tushmadi ({1})"],
+    "DHCP on {0} did not start ({1}): {2}": ["DHCP на {0} не запустился ({1}): {2}", "{0} da DHCP ishga tushmadi ({1}): {2}"],
+    "no lease for {0} ({1}) on {2}": ["нет аренды для {0} ({1}) на {2}", "{2} da {0} ({1}) uchun ijara yoʻq"],
+    "cannot release the lease: {0}": ["не удалось освободить аренду: {0}", "ijarani boʻshatib boʻlmadi: {0}"],
+    "cannot probe on {0}: {1} (port 68 in use by a DHCP client on this host?)": ["не удалось проверить на {0}: {1} (порт 68 занят DHCP-клиентом на этом хосте?)", "{0} da tekshirib boʻlmadi: {1} (68-portni shu xostdagi DHCP mijoz band qilganmi?)"],
+    "native DHCP: dnsmasq": ["собственный DHCP: dnsmasq", "oʻz DHCP serveri: dnsmasq"],
+    "the instance is {0} - see Debug > DHCP {1}; journal: {2}": ["экземпляр в состоянии {0} - см. Отладка > DHCP {1}; журнал: {2}", "nusxa holati: {0} - Debug > DHCP {1} ga qarang; jurnal: {2}"],
+    "{0} no longer has an address in {1} - guests get a gateway that does not answer": ["у {0} больше нет адреса в {1} - гости получают шлюз, который не отвечает", "{0} da endi {1} dagi manzil yoʻq - mehmonlar javob bermaydigan shlyuz oladi"],
+    "{0}-{1}, {2} of {3} addresses leased, {4} reservation(s)": ["{0}-{1}, выдано адресов: {2} из {3}, резерваций: {4}", "{0}-{1}, {3} tadan {2} ta manzil berilgan, {4} ta rezerv"],
+    "{0}-{1}, {2} of {3} addresses leased, {4} reservation(s) - the pool is almost full, make the range larger": ["{0}-{1}, выдано адресов: {2} из {3}, резерваций: {4} - пул почти заполнен, увеличьте диапазон", "{0}-{1}, {3} tadan {2} ta manzil berilgan, {4} ta rezerv - pul deyarli toʻla, diapazonni kattalashtiring"],
+    "DHCP on {0}: other DHCP server": ["DHCP на {0}: другой DHCP-сервер", "{0} da DHCP: boshqa DHCP server"],
+    "DHCP on {0}: DNS": ["DHCP на {0}: DNS", "{0} da DHCP: DNS"],
+    "no DNS server for clients - edit the network and add one": ["для клиентов не задан DNS-сервер - измените сеть и добавьте его", "mijozlar uchun DNS server yoʻq - tarmoqni tahrirlab, uni qoʻshing"],
+    # DHCP import / export
+    "Import…": ["Импорт…", "Import…"],
+    "Export…": ["Экспорт…", "Eksport…"],
+    "Import": ["Импортировать", "Import qilish"],
+    "Import {0}": ["Импортировать {0}", "{0} tasini import qilish"],
+    "Download the reservations": ["Скачать резервации", "Rezervlarni yuklab olish"],
+    "CSV with leases": ["CSV с арендами", "Ijaralar bilan CSV"],
+    "JSON with leases": ["JSON с арендами", "Ijaralar bilan JSON"],
+    "dnsmasq (dhcp-host=)": ["dnsmasq (dhcp-host=)", "dnsmasq (dhcp-host=)"],
+    "Import reservations": ["Импорт резерваций", "Rezervlarni import qilish"],
+    "Import reservations · {0}": ["Импорт резерваций · {0}", "Rezervlarni import qilish · {0}"],
+    "From another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config export) or dnsmasq (lease file, dhcp-host= lines). Nothing changes until you check the preview and click Import.": ["Из другого DHCP-сервера: CSV (со столбцами IP и MAC), JSON, XML (в том числе экспорт конфигурации Kerio Control) или dnsmasq (файл аренд, строки dhcp-host=). Ничего не меняется, пока вы не проверите предпросмотр и не нажмёте «Импортировать».", "Boshqa DHCP serverdan: CSV (IP va MAC ustunlari bilan), JSON, XML (Kerio Control konfiguratsiya eksporti ham) yoki dnsmasq (ijara fayli, dhcp-host= qatorlari). Oldindan koʻrishni tekshirib, «Import qilish»ni bosmaguningizcha hech narsa oʻzgarmaydi."],
+    "File": ["Файл", "Fayl"],
+    "Format": ["Формат", "Format"],
+    "Format: {0}": ["Формат: {0}", "Format: {0}"],
+    "detect automatically": ["определить автоматически", "avtomatik aniqlash"],
+    "Only active entries (skip expired, released, declined)": ["Только активные записи (пропустить истёкшие, освобождённые, отклонённые)", "Faqat faol yozuvlar (muddati oʻtgan, boʻshatilgan, rad etilganlarni oʻtkazib yuborish)"],
+    "Keep existing reservations (a MAC that already has one is skipped)": ["Сохранить существующие резервации (MAC, у которого она уже есть, пропускается)", "Mavjud rezervlarni saqlash (rezervi bor MAC oʻtkazib yuboriladi)"],
+    "Turn leases into reservations (otherwise only static entries are imported)": ["Превратить аренды в резервации (иначе импортируются только статические записи)", "Ijaralarni rezervga aylantirish (aks holda faqat statik yozuvlar import qilinadi)"],
+    "Name / guest": ["Имя / гость", "Nom / mehmon"],
+    "Why": ["Причина", "Sabab"],
+    "add": ["добавить", "qoʻshish"],
+    "update": ["заменить", "almashtirish"],
+    "unchanged": ["без изменений", "oʻzgarishsiz"],
+    "conflict": ["конфликт", "ziddiyat"],
+    "skip": ["пропустить", "oʻtkazib yuborish"],
+    "Import {0} reservation(s) into {1}?": ["Импортировать резерваций: {0} в {1}?", "{1} ga {0} ta rezervni import qilasizmi?"],
+    "A safety backup is taken first (Settings > Backups). dnsmasq reloads its reservations; nothing else changes.": ["Сначала делается страховочный бэкап (Настройки > Бэкапы). dnsmasq перечитывает резервации; больше ничего не меняется.", "Avval himoya bekapi olinadi (Sozlamalar > Bekaplar). dnsmasq rezervlarni qayta oʻqiydi; boshqa hech narsa oʻzgarmaydi."],
+    "Imported: {0} new, {1} changed": ["Импортировано: новых {0}, изменённых {1}", "Import qilindi: {0} ta yangi, {1} ta oʻzgargan"],
+    "the file is too large (max 2 MB)": ["файл слишком большой (не больше 2 МБ)", "fayl juda katta (koʻpi bilan 2 MB)"],
+    "the file is empty": ["файл пустой", "fayl boʻsh"],
+    "format must be one of: {0}": ["формат должен быть одним из: {0}", "format quyidagilardan biri boʻlishi kerak: {0}"],
+    "format must be csv, json or dnsmasq": ["формат должен быть csv, json или dnsmasq", "format csv, json yoki dnsmasq boʻlishi kerak"],
+    "JSON must be a list of entries (or an object with lists)": ["JSON должен быть списком записей (или объектом со списками)", "JSON yozuvlar roʻyxati (yoki roʻyxatli obyekt) boʻlishi kerak"],
+    "invalid JSON: {0}": ["неверный JSON: {0}", "notoʻgʻri JSON: {0}"],
+    "too many entries (max {0})": ["слишком много записей (не больше {0})", "yozuvlar juda koʻp (koʻpi bilan {0})"],
+    "nothing to import - select rows marked add or update": ["нечего импортировать - выберите строки с действием «добавить» или «заменить»", "import qilinadigan narsa yoʻq - «qoʻshish» yoki «almashtirish» belgili qatorlarni tanlang"],
+    "row {0} ({1}): {2} - nothing was imported": ["строка {0} ({1}): {2} - ничего не импортировано", "{0}-qator ({1}): {2} - hech narsa import qilinmadi"],
+    "XML with a DOCTYPE, entities or processing instructions is refused - export it without them": ["XML с DOCTYPE, сущностями или инструкциями обработки отклоняется - экспортируйте его без них", "DOCTYPE, entity yoki processing instruction’li XML rad etiladi - uni ularsiz eksport qiling"],
+    "XML entity &{0}; is refused (only the 5 built-in entities are allowed)": ["XML-сущность &{0}; отклонена (разрешены только 5 встроенных)", "&{0}; XML entity rad etildi (faqat 5 ta oʻrnatilgan entity ruxsat etilgan)"],
+    "XML file is too large or too deeply nested": ["XML-файл слишком большой или слишком глубоко вложен", "XML fayl juda katta yoki juda chuqur ichma-ich"],
+    "invalid XML near character {0}": ["неверный XML около символа {0}", "{0}-belgi atrofida notoʻgʻri XML"],
+    "invalid XML: unexpected </{0}>": ["неверный XML: неожиданный </{0}>", "notoʻgʻri XML: kutilmagan </{0}>"],
+    "invalid XML: more than one root element": ["неверный XML: больше одного корневого элемента", "notoʻgʻri XML: bittadan ortiq ildiz element"],
+    "invalid XML: text outside the root element": ["неверный XML: текст вне корневого элемента", "notoʻgʻri XML: ildiz elementdan tashqaridagi matn"],
+    "invalid XML: no element": ["неверный XML: нет элементов", "notoʻgʻri XML: element yoʻq"],
+    "invalid XML: <{0}> is not closed": ["неверный XML: <{0}> не закрыт", "notoʻgʻri XML: <{0}> yopilmagan"],
+    "invalid character reference &{0};": ["неверная ссылка на символ &{0};", "notoʻgʻri belgi havolasi &{0};"],
+    "state {0} (only active entries)": ["состояние {0} (только активные записи)", "holat: {0} (faqat faol yozuvlar)"],
+    "a dynamic lease - tick \"Turn leases into reservations\" to import it": ["динамическая аренда - отметьте «Превратить аренды в резервации», чтобы импортировать её", "dinamik ijara - uni import qilish uchun «Ijaralarni rezervga aylantirish»ni belgilang"],
+    "invalid MAC address {0}": ["неверный MAC-адрес {0}", "notoʻgʻri MAC manzil {0}"],
+    "invalid IP address {0}": ["неверный IP-адрес {0}", "notoʻgʻri IP manzil {0}"],
+    "{0} is outside {1}": ["{0} вне {1}", "{0} {1} dan tashqarida"],
+    "{0} is the network or broadcast address": ["{0} - адрес сети или широковещательный адрес", "{0} tarmoq yoki broadcast manzili"],
+    "IP {0} is also in row {1}": ["IP {0} есть и в строке {1}", "IP {0} {1}-qatorda ham bor"],
+    "MAC {0} is also in row {1}": ["MAC {0} есть и в строке {1}", "MAC {0} {1}-qatorda ham bor"],
+    "already reserved": ["уже зарезервирован", "allaqachon rezervlangan"],
+    "{0} is reserved for {1}": ["{0} зарезервирован за {1}", "{0} {1} uchun rezervlangan"],
+    "this MAC already has a reservation ({0}) - untick \"Keep existing reservations\" to replace it": ["у этого MAC уже есть резервация ({0}) - снимите «Сохранить существующие резервации», чтобы заменить её", "bu MAC’da allaqachon rezerv bor ({0}) - almashtirish uchun «Mavjud rezervlarni saqlash» belgisini olib tashlang"],
+    "replaces {0}": ["заменяет {0}", "{0} ni almashtiradi"],
+    "replaces {0} ({1})": ["заменяет {0} ({1})", "{0} ({1}) ni almashtiradi"],
+    "hostname already used by {0} - imported without it": ["имя хоста уже использует {0} - импортировано без него", "xost nomini allaqachon {0} ishlatmoqda - usiz import qilindi"],
+    "the guest's NIC is on {0}, not {1}": ["сетевая карта гостя на {0}, а не на {1}", "mehmonning tarmoq kartasi {1} da emas, {0} da"],
+    "{0} is the address of {1}": ["{0} - адрес {1}", "{0} - {1} manzili"],
+    # Outbound NAT
+    "Outbound NAT": ["Исходящий NAT", "Chiquvchi NAT"],
+    "+ NAT rule": ["+ Правило NAT", "+ NAT qoidasi"],
+    "New NAT rule": ["Новое правило NAT", "Yangi NAT qoidasi"],
+    "Edit NAT rule": ["Изменить правило NAT", "NAT qoidasini tahrirlash"],
+    "Guests on a private network reach the internet with this host's address. Masquerade uses the interface's current address, SNAT a fixed one. Traffic inside the network and replies to forwarded ports are left alone.": ["Гости из частной сети выходят в интернет с адресом этого хоста. Masquerade использует текущий адрес интерфейса, SNAT - фиксированный. Трафик внутри сети и ответы на проброшенные порты не затрагиваются.", "Xususiy tarmoqdagi mehmonlar internetga shu xost manzili bilan chiqadi. Masquerade interfeysning joriy manzilini, SNAT esa belgilangan manzilni ishlatadi. Tarmoq ichidagi trafik va yoʻnaltirilgan portlarga javoblar oʻzgarmaydi."],
+    "Source network": ["Исходная сеть", "Manba tarmogʻi"],
+    "Source network (the guests)": ["Исходная сеть (гости)", "Manba tarmogʻi (mehmonlar)"],
+    "Out via": ["Выход через", "Chiqish"],
+    "Out via interface": ["Выход через интерфейс", "Chiqish interfeysi"],
+    "Address": ["Адрес", "Manzil"],
+    "Masquerade": ["Masquerade", "Masquerade"],
+    "Masquerade (the interface's address)": ["Masquerade (адрес интерфейса)", "Masquerade (interfeys manzili)"],
+    "SNAT (a fixed address)": ["SNAT (фиксированный адрес)", "SNAT (belgilangan manzil)"],
+    "SNAT address": ["Адрес SNAT", "SNAT manzili"],
+    "New connections": ["Новые соединения", "Yangi ulanishlar"],
+    "optional, e.g. guests": ["необязательно, например guests", "ixtiyoriy, masalan guests"],
+    "{0} active": ["активно: {0}", "{0} ta faol"],
+    "A change on the internet-facing interface must be confirmed within 60 s, or it is reverted.": ["Изменение на интерфейсе в сторону интернета нужно подтвердить за 60 с, иначе оно будет отменено.", "Internetga qaragan interfeysdagi oʻzgarishni 60 soniya ichida tasdiqlash kerak, aks holda u bekor qilinadi."],
+    "The new outbound NAT is active.": ["Новый исходящий NAT активен.", "Yangi chiquvchi NAT faol."],
+    "Apply the NAT rule?": ["Применить правило NAT?", "NAT qoidasini qoʻllaysizmi?"],
+    "Delete this NAT rule?": ["Удалить это правило NAT?", "Bu NAT qoidasini oʻchirasizmi?"],
+    "It takes effect now.": ["Изменение вступает в силу сразу.", "Oʻzgarish darhol kuchga kiradi."],
+    "It takes effect now. Confirm within 60 s, or the previous NAT rules come back.": ["Изменение вступает в силу сразу. Подтвердите его за 60 с, иначе вернутся прежние правила NAT.", "Oʻzgarish darhol kuchga kiradi. Uni 60 soniya ichida tasdiqlang, aks holda oldingi NAT qoidalari qaytadi."],
+    "Other NAT rule for {0}": ["Другое правило NAT для {0}", "{0} uchun boshqa NAT qoidasi"],
+    "Other NAT rule for the same traffic: {0}": ["Другое правило NAT для того же трафика: {0}", "Shu trafik uchun boshqa NAT qoidasi: {0}"],
+    "{0} - matches the same traffic; the pve-gateway rule runs first, remove the other one if it is not needed": ["{0} - совпадает с тем же трафиком; правило pve-gateway срабатывает первым, удалите другое, если оно не нужно", "{0} - shu trafikka mos keladi; pve-gateway qoidasi birinchi ishlaydi, kerak boʻlmasa boshqasini oʻchiring"],
+    "net.ipv4.ip_forward is off": ["net.ipv4.ip_forward выключен", "net.ipv4.ip_forward oʻchiq"],
+    "Guests can not reach the internet through this host - click Re-apply on the Ports tab.": ["Гости не могут выйти в интернет через этот хост - нажмите «Применить заново» на вкладке Порты.", "Mehmonlar bu xost orqali internetga chiqa olmaydi - Portlar yorligʻida «Qayta qoʻllash»ni bosing."],
+    "outbound NAT {0}": ["исходящий NAT {0}", "chiquvchi NAT {0}"],
+    "outbound NAT {0}: other NAT rule": ["исходящий NAT {0}: другое правило NAT", "chiquvchi NAT {0}: boshqa NAT qoidasi"],
+    "{0} -> {1} (masquerade)": ["{0} -> {1} (masquerade)", "{0} -> {1} (masquerade)"],
+    "{0} -> {1} (SNAT to {2})": ["{0} -> {1} (SNAT на {2})", "{0} -> {1} ({2} ga SNAT)"],
+    "interface {0} does not exist - edit the rule on the Network tab": ["интерфейса {0} нет - измените правило на вкладке Сеть", "{0} interfeysi yoʻq - qoidani Tarmoq yorligʻida tahrirlang"],
+    "{0} is no longer an address of {1} - SNAT sends packets the network can't answer; edit the rule or switch it to masquerade": ["{0} больше не адрес {1} - SNAT отправляет пакеты, на которые сеть не сможет ответить; измените правило или переключите его на masquerade", "{0} endi {1} manzili emas - SNAT tarmoq javob bera olmaydigan paketlar yuboradi; qoidani tahrirlang yoki masquerade ga oʻtkazing"],
+    "the rule is not loaded - click Re-apply": ["правило не загружено - нажмите «Применить заново»", "qoida yuklanmagan - «Qayta qoʻllash»ni bosing"],
+    "NAT rule must be an object": ["правило NAT должно быть объектом", "NAT qoidasi obyekt boʻlishi kerak"],
+    "NAT rule not found": ["правило NAT не найдено", "NAT qoidasi topilmadi"],
+    "source must be an IPv4 network, e.g. 10.10.10.0/24": ["источник должен быть сетью IPv4, например 10.10.10.0/24", "manba IPv4 tarmogʻi boʻlishi kerak, masalan 10.10.10.0/24"],
+    "source 0.0.0.0/0 would also rewrite the host's own traffic - give the guests' network, e.g. 10.10.10.0/24": ["источник 0.0.0.0/0 изменил бы и собственный трафик хоста - укажите сеть гостей, например 10.10.10.0/24", "0.0.0.0/0 manbasi xostning oʻz trafigini ham oʻzgartiradi - mehmonlar tarmogʻini kiriting, masalan 10.10.10.0/24"],
+    "choose the outgoing interface (the one towards the internet, e.g. vmbr0)": ["выберите исходящий интерфейс (в сторону интернета, например vmbr0)", "chiquvchi interfeysni tanlang (internet tomonidagi, masalan vmbr0)"],
+    "mode must be masquerade or snat": ["режим должен быть masquerade или snat", "rejim masquerade yoki snat boʻlishi kerak"],
+    "SNAT needs the address to use, e.g. 203.0.113.10": ["для SNAT нужен адрес, например 203.0.113.10", "SNAT uchun manzil kerak, masalan 203.0.113.10"],
+    "interface {0} does not exist on this host": ["интерфейса {0} на этом хосте нет", "bu xostda {0} interfeysi yoʻq"],
+    "{0} is not an address of {1} - SNAT needs one of: {2}": ["{0} - не адрес {1}; для SNAT нужен один из: {2}", "{0} {1} manzili emas - SNAT uchun quyidagilardan biri kerak: {2}"],
+    "source {0} contains {1}, the host's own address on {2} - it would rewrite the host's own traffic; give the guests' network": ["источник {0} содержит {1} - собственный адрес хоста на {2}; это изменило бы трафик самого хоста, укажите сеть гостей", "{0} manbasi {1} ni oʻz ichiga oladi - bu {2} dagi xostning oʻz manzili; xostning oʻz trafigi oʻzgarib ketadi, mehmonlar tarmogʻini kiriting"],
+    "source {0} overlaps NAT rule '{1}' ({2}) on {3}": ["источник {0} пересекается с правилом NAT '{1}' ({2}) на {3}", "{0} manbasi {3} dagi '{1}' ({2}) NAT qoidasi bilan kesishadi"],
+    "source {0} overlaps WireGuard tunnel {1}, which already masquerades its clients": ["источник {0} пересекается с туннелем WireGuard {1}, который уже маскирует своих клиентов", "{0} manbasi WireGuard {1} tunneli bilan kesishadi, u allaqachon oʻz mijozlarini maskalaydi"],
+    "before a change": ["перед изменением", "oʻzgarishdan oldin"],
+    # Transactions and confirmation
+    "cannot take the safety backup, nothing was changed: {0}": ["не удалось сделать страховочный бэкап, ничего не изменено: {0}", "himoya bekapini yaratib boʻlmadi, hech narsa oʻzgarmadi: {0}"],
+    "nothing to confirm - the change was already reverted or kept": ["нечего подтверждать - изменение уже отменено или сохранено", "tasdiqlanadigan narsa yoʻq - oʻzgarish allaqachon bekor qilingan yoki saqlangan"],
+    "{0} - nothing was changed": ["{0} - ничего не изменено", "{0} - hech narsa oʻzgarmadi"],
+    "{0} (restoring the previous configuration also failed: {1})": ["{0} (восстановить предыдущую конфигурацию тоже не удалось: {1})", "{0} (oldingi konfiguratsiyani tiklash ham amalga oshmadi: {1})"],
+    "restore failed: {0}": ["восстановление не удалось: {0}", "tiklash amalga oshmadi: {0}"],
+    "pve-gateway's iptables hooks are missing after the apply": ["после применения нет переходов iptables в цепочки pve-gateway", "qoʻllangandan keyin pve-gateway zanjirlariga iptables oʻtishlari yoʻq"],
+    "Applies: {0}": ["Применяется: {0}", "Qoʻllanadi: {0}"],
+    "Nothing on the host changes.": ["На хосте ничего не меняется.", "Xostda hech narsa oʻzgarmaydi."],
+    "No changes.": ["Изменений нет.", "Oʻzgarishlar yoʻq."],
+    "… and {0} more": ["… и ещё {0}", "… va yana {0} ta"],
+    # WireGuard lifecycle and health
+    "/etc/wireguard/{0}.conf exists and isn't managed by pve-gateway - pick another name": ["/etc/wireguard/{0}.conf уже существует и не управляется pve-gateway - выберите другое имя", "/etc/wireguard/{0}.conf mavjud va pve-gateway tomonidan boshqarilmaydi - boshqa nom tanlang"],
+    "interface {0} already exists on this host and isn't managed by pve-gateway - pick another name": ["интерфейс {0} уже есть на этом хосте и не управляется pve-gateway - выберите другое имя", "{0} interfeysi bu xostda allaqachon bor va pve-gateway tomonidan boshqarilmaydi - boshqa nom tanlang"],
+    "UDP port {0} is already in use on this host ({1}) - pick another port": ["UDP-порт {0} уже занят на этом хосте ({1}) - выберите другой порт", "UDP {0} porti bu xostda allaqachon band ({1}) - boshqa port tanlang"],
+    "another socket (a WireGuard interface or a kernel service)": ["другой сокет (интерфейс WireGuard или служба ядра)", "boshqa soket (WireGuard interfeysi yoki yadro xizmati)"],
+    "{0} is IPv6, but IPv6 is turned off on this host": ["{0} - это IPv6, но IPv6 на этом хосте выключен", "{0} - bu IPv6, lekin bu xostda IPv6 oʻchirilgan"],
+    "a site's networks can't include the default route (0.0.0.0/0) - list its LAN subnets": ["сети площадки не могут включать маршрут по умолчанию (0.0.0.0/0) - перечислите её локальные подсети", "sayt tarmoqlari standart marshrutni (0.0.0.0/0) oʻz ichiga ololmaydi - uning LAN quyi tarmoqlarini sanab bering"],
+    "{0} overlaps the tunnel network {1}": ["{0} пересекается с сетью туннеля {1}", "{0} tunnel tarmogʻi {1} bilan kesishadi"],
+    "{0} overlaps {1} of peer {2}": ["{0} пересекается с {1} пира {2}", "{0} {2} peerining {1} tarmogʻi bilan kesishadi"],
+    "{0} overlaps {1} of peer {2} on tunnel {3}": ["{0} пересекается с {1} пира {2} в туннеле {3}", "{0} {3} tunnelidagi {2} peerining {1} tarmogʻi bilan kesishadi"],
+    "{0} overlaps the host network {1} on {2} - routing it into the tunnel would cut it off": ["{0} пересекается с сетью хоста {1} на {2} - маршрут в туннель отрезал бы её", "{0} {2} dagi {1} xost tarmogʻi bilan kesishadi - uni tunnelga yoʻnaltirish bu tarmoqni uzib qoʻyadi"],
+    "a route to {0} already exists (dev {1}) - wg-quick would fail with 'RTNETLINK answers: File exists'": ["маршрут в {0} уже существует (dev {1}) - wg-quick завершился бы с ошибкой 'RTNETLINK answers: File exists'", "{0} ga marshrut allaqachon bor (dev {1}) - wg-quick 'RTNETLINK answers: File exists' xatosi bilan toʻxtardi"],
+    "the peers {0} have addresses outside {1} - keep the subnet, or remove those peers first": ["у пиров {0} адреса вне {1} - оставьте подсеть или сначала удалите этих пиров", "{0} peerlarining manzillari {1} dan tashqarida - quyi tarmoqni oʻzgartirmang yoki avval bu peerlarni oʻchiring"],
+    "WireGuard {0}: {1} - {2}": ["WireGuard {0}: {1} - {2}", "WireGuard {0}: {1} - {2}"],
+    "WireGuard {0}: could not stop it: {1}": ["WireGuard {0}: не удалось остановить: {1}", "WireGuard {0}: toʻxtatib boʻlmadi: {1}"],
+    "{0} (rolling back the other tunnels also failed: {1})": ["{0} (откат остальных туннелей тоже не удался: {1})", "{0} (boshqa tunnellarni orqaga qaytarish ham bajarilmadi: {1})"],
+    "/etc/wireguard/{0}.conf isn't managed by pve-gateway - not touching it (rename the tunnel)": ["/etc/wireguard/{0}.conf не управляется pve-gateway - файл не трогаем (переименуйте туннель)", "/etc/wireguard/{0}.conf pve-gateway tomonidan boshqarilmaydi - unga tegilmaydi (tunnel nomini oʻzgartiring)"],
+    "the wireguard kernel module is not available - run: modprobe wireguard (and check the running kernel)": ["модуль ядра wireguard недоступен - выполните: modprobe wireguard (и проверьте работающее ядро)", "wireguard yadro moduli mavjud emas - bajaring: modprobe wireguard (va ishlayotgan yadroni tekshiring)"],
+    "previous config restored; the running tunnel was not changed": ["предыдущая конфигурация восстановлена; работающий туннель не изменялся", "oldingi konfiguratsiya tiklandi; ishlab turgan tunnel oʻzgartirilmadi"],
+    "previous config restored and the tunnel is up again": ["предыдущая конфигурация восстановлена, туннель снова работает", "oldingi konfiguratsiya tiklandi va tunnel yana ishlayapti"],
+    "previous config restored, but the tunnel did not come back: {0}": ["предыдущая конфигурация восстановлена, но туннель не поднялся: {0}", "oldingi konfiguratsiya tiklandi, lekin tunnel qayta ishga tushmadi: {0}"],
+    "previous config restored, the tunnel stays down as before": ["предыдущая конфигурация восстановлена, туннель остаётся выключенным, как и был", "oldingi konfiguratsiya tiklandi, tunnel avvalgidek oʻchiq qoladi"],
+    "new tunnel, nothing to restore; its config stays in /etc/wireguard/{0}.conf for inspection": ["новый туннель, восстанавливать нечего; его конфигурация оставлена в /etc/wireguard/{0}.conf для проверки", "yangi tunnel, tiklanadigan narsa yoʻq; uning konfiguratsiyasi tekshirish uchun /etc/wireguard/{0}.conf da qoldirildi"],
+    "wg-quick strip failed (exit {0}): {1}": ["wg-quick strip завершился с ошибкой (код {0}): {1}", "wg-quick strip bajarilmadi (kod {0}): {1}"],
+    "wg syncconf failed (exit {0}): {1}": ["wg syncconf завершился с ошибкой (код {0}): {1}", "wg syncconf bajarilmadi (kod {0}): {1}"],
+    "the interface did not come up": ["интерфейс не поднялся", "interfeys ishga tushmadi"],
+    "config file": ["файл конфигурации", "konfiguratsiya fayli"],
+    "interface": ["интерфейс", "interfeys"],
+    "listen port": ["порт", "port"],
+    "routes": ["маршруты", "marshrutlar"],
+    "handshakes": ["рукопожатия", "handshake lar"],
+    "systemd unit": ["юнит systemd", "systemd unit"],
+    "auto-recovery": ["автовосстановление", "avtotiklash"],
+    "missing - save the tunnel again to rewrite it": ["отсутствует - сохраните туннель ещё раз, чтобы записать его заново", "yoʻq - qayta yozish uchun tunnelni yana saqlang"],
+    "not managed by pve-gateway": ["не управляется pve-gateway", "pve-gateway tomonidan boshqarilmaydi"],
+    "missing - check the last apply below and: journalctl -u wg-quick@{0}": ["отсутствует - смотрите последнее применение ниже и: journalctl -u wg-quick@{0}", "yoʻq - quyidagi oxirgi qoʻllashni va journalctl -u wg-quick@{0} ni tekshiring"],
+    "administratively down - run: ip link set {0} up": ["выключен администратором - выполните: ip link set {0} up", "maʼmuriy oʻchirilgan - bajaring: ip link set {0} up"],
+    "listening on {0}, expected {1} - save the tunnel again": ["слушает {0}, ожидается {1} - сохраните туннель ещё раз", "{0} ni tinglayapti, {1} kutilgan - tunnelni yana saqlang"],
+    "missing: {0} - save the tunnel again": ["отсутствуют: {0} - сохраните туннель ещё раз", "yoʻq: {0} - tunnelni yana saqlang"],
+    "{0} route(s) into the tunnel": ["маршрутов в туннель: {0}", "tunnelga {0} ta marshrut"],
+    "{0}/{1} peers with a handshake in the last 3 minutes": ["пиров с рукопожатием за последние 3 минуты: {0}/{1}", "oxirgi 3 daqiqada handshake qilgan peerlar: {0}/{1}"],
+    "wg-quick@{0} {1}": ["wg-quick@{0} {1}", "wg-quick@{0} {1}"],
+    "{0} {1} ago by {2} ({3})": ["{0} {1} назад, {2} ({3})", "{0} {1} oldin, {2} ({3})"],
+    "{0} {1} ago by {2} ({3}) - {4}": ["{0} {1} назад, {2} ({3}) - {4}", "{0} {1} oldin, {2} ({3}) - {4}"],
+    "{0} {1} ago by {2} ({3}) - {4} - rollback: {5}": ["{0} {1} назад, {2} ({3}) - {4} - откат: {5}", "{0} {1} oldin, {2} ({3}) - {4} - orqaga qaytarish: {5}"],
+    "gave up after {0} attempts in 24 h - fix the cause, then save the tunnel": ["остановлено после {0} попыток за 24 ч - устраните причину и сохраните туннель", "24 soatda {0} urinishdan keyin toʻxtatildi - sababini tuzating, soʻng tunnelni saqlang"],
+    "{0} attempt(s) in 24 h, next in {1}": ["попыток за 24 ч: {0}, следующая через {1}", "24 soatda {0} ta urinish, keyingisi {1} dan keyin"],
+    "Bring a tunnel back automatically if its interface disappears": ["Автоматически поднимать туннель, если его интерфейс пропал", "Interfeysi yoʻqolsa, tunnelni avtomatik qayta ishga tushirish"],
+    "Only a missing or stopped interface is restarted - never because peers are offline. Pauses of 1, 5, 15 and 60 minutes between tries, at most 6 tries a day, then an alert.": ["Перезапускается только пропавший или остановленный интерфейс - никогда из-за того, что пиры не в сети. Паузы между попытками 1, 5, 15 и 60 минут, не больше 6 попыток в сутки, затем оповещение.", "Faqat yoʻqolgan yoki toʻxtagan interfeys qayta ishga tushiriladi - peerlar oflayn boʻlgani uchun hech qachon. Urinishlar orasida 1, 5, 15 va 60 daqiqa tanaffus, sutkasiga koʻpi bilan 6 urinish, soʻng ogohlantirish."],
+    "automatic recovery of WireGuard tunnels": ["автовосстановление туннелей WireGuard", "WireGuard tunnellarini avtotiklash"],
+    "Health: all checks pass": ["Состояние: все проверки пройдены", "Holat: barcha tekshiruvlar oʻtdi"],
+    "Health: {0} problem(s)": ["Состояние: проблем - {0}", "Holat: {0} ta muammo"],
     "Domains (nginx)": ["Домены (nginx)", "Domenlar (nginx)"],
     "HTTP/2 for HTTPS domains": ["HTTP/2 для HTTPS-доменов", "HTTPS domenlar uchun HTTP/2"],
     "HTTP/2 for domains": ["HTTP/2 для доменов", "domenlar uchun HTTP/2"],
@@ -7031,6 +10172,7 @@ INDEX_HTML = r"""<!doctype html>
     <span id="who" class="muted"></span>
     <button id="logout" class="ghost">Sign out</button>
   </header>
+  <div id="pendingBar" hidden></div>
   <main id="view-rules">
     <div class="bar">
       <button id="addBtn">+ Add rule</button>
@@ -7119,9 +10261,6 @@ INDEX_HTML = r"""<!doctype html>
   <main id="view-security" hidden>
     <div class="sub-head" style="margin-top:0"><h2>Firewall</h2><span id="fwState"></span><span class="spacer"></span>
       <span id="fwDirty" class="muted small"></span><button type="button" id="fwApply">Apply</button></div>
-    <div id="fwPending" class="card banner warn-banner" hidden>The new firewall is active. <b>Can you still reach this page?</b>
-      It is reverted in <b id="fwLeft"></b> s unless you keep it.
-      <span class="spacer"></span><button type="button" id="fwKeep">Keep</button><button type="button" class="ghost" id="fwRevert">Revert now</button></div>
     <p id="fwErr" class="err"></p>
     <div class="card form-card">
       <div class="grid">
@@ -7189,12 +10328,67 @@ INDEX_HTML = r"""<!doctype html>
       <button type="button" id="wgInstall" hidden>Install WireGuard</button>
       <button type="button" id="wgNewTunnel" class="ghost" hidden>+ New tunnel</button></div>
     <p id="wgMsg" class="muted small"></p>
+    <label class="check" id="wgRecoverRow" hidden><input type="checkbox" id="wgAutoRecover"> Bring a tunnel back automatically if its interface disappears</label>
+    <p class="hint" id="wgRecoverHint" hidden>Only a missing or stopped interface is restarted - never because peers are offline. Pauses of 1, 5, 15 and 60 minutes between tries, at most 6 tries a day, then an alert.</p>
     <div id="wgTunnels"></div>
     <p class="muted small">Clients reach the tunnel network and the routes you list (e.g. the guest bridges). With NAT on, guests see
       this host's bridge address, so they need no route back to the VPN. The WireGuard port is opened in pve-gateway's firewall automatically.</p>
   </main>
   <main id="view-network" hidden>
-    <div class="sub-head" style="margin-top:0"><h2>Network: DHCP, IPAM &amp; DNS</h2><span id="sdnState"></span><span class="spacer"></span>
+    <div class="sub-head" style="margin-top:0"><h2>Outbound NAT</h2><span id="natState"></span><span class="spacer"></span>
+      <button type="button" id="natAdd">+ NAT rule</button></div>
+    <p class="muted small">Guests on a private network reach the internet with this host's address. Masquerade uses the interface's
+      current address, SNAT a fixed one. Traffic inside the network and replies to forwarded ports are left alone.</p>
+    <p id="natErr" class="err"></p>
+    <ul id="natChecks" class="checks card" hidden></ul>
+    <div class="card scroll" id="natBox" hidden><table>
+      <thead><tr><th>On</th><th>Name</th><th>Source network</th><th>Out via</th><th>Address</th><th class="num">New connections</th><th></th></tr></thead>
+      <tbody id="natRows"></tbody></table></div>
+    <div class="sub-head"><h2>Bridge addresses</h2><span id="bipState"></span><span class="spacer"></span>
+      <button type="button" id="bipAdd">+ Address</button></div>
+    <p class="muted small">Extra IPv4 addresses on existing bridges - for example a second guest network on vmbr1 or another public IP
+      on vmbr0. Only that address is added or removed; networking is never restarted and /etc/network/interfaces is not edited.</p>
+    <p id="bipErr" class="err"></p>
+    <ul id="bipChecks" class="checks card" hidden></ul>
+    <div class="card scroll" id="bipBox" hidden><table>
+      <thead><tr><th>On</th><th>Bridge</th><th>Address</th><th>Name</th><th>Status</th><th></th></tr></thead>
+      <tbody id="bipRows"></tbody></table></div>
+    <div class="sub-head"><h2>Native DHCP</h2><span id="dhcpState"></span><span class="spacer"></span>
+      <button type="button" id="dhcpInstall" class="ghost" hidden>Install dnsmasq</button>
+      <button type="button" id="dhcpAdd">+ DHCP on a bridge</button></div>
+    <p class="muted small">DHCP for guests on an ordinary Linux bridge, without SDN: pve-gateway runs one dnsmasq per bridge
+      (pvegw-dhcp@&lt;bridge&gt;, DHCP only). A reservation always gives a guest's MAC address the same IP.</p>
+    <p id="dhcpErr" class="err"></p>
+    <ul id="dhcpChecks" class="checks card" hidden></ul>
+    <div id="dhcpNets"></div>
+    <div class="sub-head"><h2>DNS server</h2><span id="dnsState"></span><span class="spacer"></span></div>
+    <p class="muted small">A caching DNS server for guests (pvegw-dns), on the addresses of the bridges you choose. It also answers
+      local names: the records below and the hostnames of native DHCP reservations.</p>
+    <div class="card form-card dns-card">
+      <ul id="dnsChecks" class="checks" hidden></ul>
+      <label class="check"><input type="checkbox" id="dnsEnabled"> Run the DNS server</label>
+      <div class="dns-field"><span>Listen on</span><div id="dnsBridges" class="check-list"></div></div>
+      <div class="grid">
+        <label>Upstream DNS servers<input id="dnsUpstream" spellcheck="false"></label>
+        <label>Cache size (entries)<input id="dnsCache" type="number" min="0" max="10000"></label>
+        <label>Local domain<input id="dnsDomain" placeholder="optional, e.g. lan" spellcheck="false"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="dnsDhcpNames"> Answer the hostnames of native DHCP reservations</label>
+      <div class="grid">
+        <label>Conditional forwarding (one per line: domain = server, server)<textarea id="dnsForwards" rows="3" spellcheck="false" placeholder="corp.example = 10.0.0.53&#10;10.in-addr.arpa = 10.0.0.53"></textarea></label>
+        <label>Local records (one per line: name address)<textarea id="dnsHosts" rows="3" spellcheck="false" placeholder="nas.lan 10.10.10.5"></textarea></label>
+      </div>
+      <div class="dns-field"><span>Redirect guests' DNS to this server on</span><div id="dnsRedirect" class="check-list"></div></div>
+      <p class="hint">Guests on these bridges that ask another DNS server (8.8.8.8, the provider's) get the answer from this one instead.</p>
+      <label class="check"><input type="checkbox" id="dnsLog"> Log every query (for troubleshooting, in Debug)</label>
+      <label class="check" id="dnsWanRow" hidden><input type="checkbox" id="dnsAllowWan"> Allow on the WAN interface (only behind a firewall: an open resolver is abused for attacks)</label>
+      <p id="dnsErr" class="err"></p>
+      <div class="actions"><span id="dnsDirty" class="muted small"></span><span class="spacer"></span>
+        <button type="button" class="ghost" id="dnsInstall" hidden>Install dnsmasq</button><button type="button" id="dnsSave">Apply</button></div>
+      <div class="dns-test"><input id="dnsTestName" placeholder="name to look up, e.g. web.lan" spellcheck="false">
+        <button type="button" class="ghost" id="dnsTest">Look up</button><span id="dnsTestOut" class="small no-tr"></span></div>
+    </div>
+    <div class="sub-head"><h2>Network: DHCP, IPAM &amp; DNS</h2><span id="sdnState"></span><span class="spacer"></span>
       <button type="button" id="sdnInstall" hidden>Install dnsmasq</button>
       <button type="button" id="sdnNewZone" class="ghost" hidden>+ Zone</button></div>
     <p id="sdnMsg" class="muted small"></p>
@@ -7431,6 +10625,104 @@ INDEX_HTML = r"""<!doctype html>
   </form>
 </dialog>
 
+<dialog id="dhcpDlg">
+  <form id="dhcpForm" class="form">
+    <h2 id="dhcpTitle">DHCP on a bridge</h2>
+    <div class="grid">
+      <label class="wide">Bridge<select name="bridge"></select></label>
+      <label>Range start<input name="start" placeholder="10.10.10.100" spellcheck="false"></label>
+      <label>Range end<input name="end" placeholder="10.10.10.200" spellcheck="false"></label>
+      <label>Gateway for clients<input name="gateway" placeholder="the bridge's address" spellcheck="false"></label>
+      <label>DNS servers for clients<input name="dns" spellcheck="false">
+        <button type="button" class="link" id="dhcpDnsSelf" hidden>use this host's DNS server</button></label>
+      <label>Lease time<input name="lease_time" placeholder="12h" spellcheck="false"></label>
+      <label>Domain<input name="domain" placeholder="optional, e.g. lan" spellcheck="false"></label>
+      <label class="wide">Excluded addresses (one address or range a-b per line)<textarea name="exclusions" rows="2" spellcheck="false" placeholder="10.10.10.150-10.10.10.159"></textarea></label>
+      <label class="wide">Comment<input name="comment" maxlength="120" placeholder="optional"></label>
+      <label class="check wide"><input type="checkbox" name="known_only"> Only guests with a reservation get an address</label>
+      <label class="check wide dhcp-wan"><input type="checkbox" name="allow_wan"> Allow on the WAN interface (this would answer DHCP requests from the provider's network)</label>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+    </div>
+    <p class="muted small">Another DHCP server on the same network (a router VM, the provider's box) would hand out addresses too - use Check for other DHCP servers after saving.</p>
+    <p id="dhcpFErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="bipDlg">
+  <form id="bipForm" class="form">
+    <h2 id="bipTitle">Bridge address</h2>
+    <div class="grid">
+      <label class="wide">Bridge<select name="bridge"></select></label>
+      <label>Address / prefix length<input name="cidr" placeholder="10.10.20.1/24" spellcheck="false"></label>
+      <label>Name<input name="label" maxlength="40" placeholder="optional, e.g. lab network"></label>
+      <label class="wide">Comment<input name="comment" maxlength="120" placeholder="optional"></label>
+      <label class="check wide"><input type="checkbox" name="force"> Add even if another device answers for this address (ARP)</label>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+    </div>
+    <p class="muted small">Removing or changing an address, or adding one on the WAN bridge, must be confirmed within 60 s, or it is reverted.</p>
+    <p id="bipFErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="dhcpImpDlg" class="wide-dlg">
+  <form id="dhcpImpForm" class="form">
+    <h2 id="dhcpImpTitle">Import reservations</h2>
+    <p class="muted small">From another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config
+      export) or dnsmasq (lease file, dhcp-host= lines). Nothing changes until you check the preview and click Import.</p>
+    <div class="grid">
+      <label class="wide">File<input type="file" name="file" accept=".csv,.json,.xml,.conf,.leases,.txt,text/*"></label>
+      <label>Format<select name="format"><option value="auto">detect automatically</option><option value="csv">CSV</option>
+        <option value="json">JSON</option><option value="xml">XML</option><option value="dnsmasq">dnsmasq</option></select></label>
+      <label class="check wide"><input type="checkbox" name="only_active" checked> Only active entries (skip expired, released, declined)</label>
+      <label class="check wide"><input type="checkbox" name="keep_existing" checked> Keep existing reservations (a MAC that already has one is skipped)</label>
+      <label class="check wide"><input type="checkbox" name="reserve_all"> Turn leases into reservations (otherwise only static entries are imported)</label>
+    </div>
+    <p id="dhcpImpSum" class="small"></p>
+    <div class="scroll imp-table" id="dhcpImpBox" hidden><table>
+      <thead><tr><th></th><th class="num">#</th><th>IP</th><th>MAC</th><th>Hostname</th><th>Name / guest</th><th>Action</th><th>Why</th></tr></thead>
+      <tbody id="dhcpImpRows"></tbody></table></div>
+    <p id="dhcpImpErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit" id="dhcpImpGo" disabled>Import</button></div>
+  </form>
+</dialog>
+
+<dialog id="dhcpRDlg">
+  <form id="dhcpRForm" class="form">
+    <h2 id="dhcpRTitle">Reservation</h2>
+    <div class="grid">
+      <label class="wide">Guest network device<select name="guest"></select></label>
+      <label>MAC address<input name="mac" placeholder="bc:24:11:12:34:56" spellcheck="false"></label>
+      <label>IP address<input name="ip" spellcheck="false"></label>
+      <label>Hostname<input name="hostname" placeholder="optional, e.g. web-01" spellcheck="false"></label>
+      <label>Name<input name="name" maxlength="40" placeholder="optional, shown here only"></label>
+    </div>
+    <p class="muted small">The guest's own hostname is not changed. A running guest gets the new address when it renews its lease (or after a restart).</p>
+    <p id="dhcpRErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="natDlg">
+  <form id="natForm" class="form">
+    <h2 id="natTitle">New NAT rule</h2>
+    <div class="grid">
+      <label>Name<input name="name" maxlength="40" placeholder="optional, e.g. guests"></label>
+      <label>Source network (the guests)<input name="source" list="natNets" placeholder="10.10.10.0/24" spellcheck="false"></label>
+      <label>Out via interface<select name="out_iface"></select></label>
+      <label>Address<select name="mode"><option value="masquerade">Masquerade (the interface's address)</option><option value="snat">SNAT (a fixed address)</option></select></label>
+      <label class="snat-only">SNAT address<select name="snat_ip"></select></label>
+      <label class="wide">Comment<input name="comment" maxlength="120" placeholder="optional"></label>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+    </div>
+    <datalist id="natNets"></datalist>
+    <p class="muted small">A change on the internet-facing interface must be confirmed within 60 s, or it is reverted.</p>
+    <p id="natFErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
 <dialog id="sdnIDlg">
   <form id="sdnIForm" class="form">
     <h2>New IP reservation</h2>
@@ -7497,6 +10789,7 @@ INDEX_HTML = r"""<!doctype html>
   <form method="dialog">
     <h2 id="askTitle"></h2>
     <p id="askText" class="muted"></p>
+    <div id="askExtra"></div>
     <div class="actions"><button value="no" class="ghost">Cancel</button><button value="yes" id="askOk">OK</button></div>
   </form>
 </dialog>
@@ -7570,6 +10863,9 @@ h1.brand{display:flex;align-items:center;gap:9px}h1.brand img{flex:none;border-r
 code{font-size:12px;background:var(--line);padding:1px 4px;border-radius:4px}
 header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
 main{max-width:1200px;margin:0 auto;padding:16px 20px}
+.preview{margin:4px 0 8px}.preview-list{max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--bg)}
+.preview-list>div{white-space:pre-wrap;word-break:break-all}.diff-add{color:var(--ok)}.diff-remove{color:var(--bad)}.diff-change{color:var(--warn)}
+#pendingBar{max-width:1200px;margin:0 auto;padding:16px 20px 0}#pendingBar .warn-banner{margin-bottom:0}#pendingBar .warn-banner+.warn-banner{margin-top:8px}
 .spacer{flex:1}.muted{color:var(--muted)}.small{font-size:12px}.pad{padding:16px;margin:0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px}
 .scroll{overflow-x:auto}
@@ -7664,13 +10960,18 @@ button.net:hover{border-color:var(--muted)}button.net.wan{border-color:var(--acc
 form > .hint{margin:12px 0 0}
 #wcFields:empty{display:none}
 .names a{color:var(--fg);text-decoration:none;font-weight:500}.names a:hover{text-decoration:underline}
-.names .alias{display:block;color:var(--muted);font-size:12px}
+.dns-card .dns-field{margin:8px 0}.dns-card .dns-field>span{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
+.check-list{display:flex;flex-wrap:wrap;gap:4px 16px}.dns-test{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.dns-test input{width:260px}#dhcpDnsSelf{display:block;margin-top:2px;font-size:12px}
+.dhcp-card{padding:12px 14px;margin-bottom:12px}.export-sel{width:auto}.imp-count{margin-left:10px}.imp-count b{margin-left:4px}.imp-table{max-height:320px;overflow:auto}
+dialog.wide-dlg{width:min(980px,96vw)}.dhcp-card .dhcp-head{margin:0 0 6px}.dhcp-card .dhcp-tools{margin:6px 0}.dhcp-card .meta{color:var(--muted);font-size:12px;margin:0}.dhcp-card .sub-head{flex-wrap:wrap;gap:8px}.dhcp-card pre{max-height:120px;overflow:auto}
+.names .alias{display:block;color:var(--muted);font-size:12px}.warn-text{color:var(--warn)}
 .pending-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:12px;border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 #view-network .sub-head{flex-wrap:wrap}#view-network .sub-head button{white-space:nowrap}
 tr.sub td:first-child{padding-left:22px}#sdnZones td .chip{margin-left:6px;font-family:inherit}
 .mockbar{padding:12px 14px;margin-bottom:12px;display:flex;flex-direction:column;gap:6px;border-style:dashed;border-color:var(--warn)}
 .mockbtns{display:flex;flex-wrap:wrap;gap:6px}.mockbtns button{padding:4px 10px;font-size:12px}
-@media (max-width:560px){.grid{grid-template-columns:1fr}header,main{padding-left:16px;padding-right:16px}}
+@media (max-width:560px){.grid{grid-template-columns:1fr}header,main,#pendingBar{padding-left:16px;padding-right:16px}}
 """
 
 APP_JS = r"""
@@ -7769,13 +11070,27 @@ async function api(method, path, body) {
 }
 
 // Confirmation for every change: ask(title, detail, okLabel, danger) -> Promise<boolean>. Escape / Cancel = no.
-function ask(title, text, ok, danger) {
+function ask(title, text, ok, danger, extra) {
   const d = $('#askDlg');
   if (d.open) { d.returnValue = ''; d.onclose && d.onclose(); d.onclose = null; d.close(); }  // a second click: the first question is cancelled
   $('#askTitle').textContent = title; $('#askText').textContent = text || ''; $('#askText').hidden = !text;
+  $('#askExtra').replaceChildren(...(extra ? [extra] : []));
   $('#askOk').textContent = ok || 'Save'; $('#askOk').classList.toggle('danger', !!danger);
   d.returnValue = '';
   return new Promise(res => { d.onclose = () => res(d.returnValue === 'yes'); d.showModal(); $('#askOk').focus(); });
+}
+// What a change would do (?dry_run=1 answer): the config differences, failed checks, and the parts it applies.
+function previewBox(p) {
+  const sym = {add: '+', remove: '−', change: '~'};
+  const rows = (p.changes || []).slice(0, 40).map(c => el('div', {class: 'mono small'},
+    el('span', {class: 'diff-' + c.op, textContent: sym[c.op] + ' '}), el('span', {class: 'no-tr', textContent: c.path}),
+    c.op === 'change' ? el('span', {class: 'muted no-tr', textContent: ': ' + c.old + ' → ' + c.new}) : null));
+  const bad = Object.entries(p.tests || {}).filter(([, v]) => v !== 'ok');
+  return el('div', {class: 'preview'},
+    el('p', {class: 'muted small', textContent: p.components.length ? 'Applies: ' + p.components.join(', ') : 'Nothing on the host changes.'}),
+    ...bad.map(([k, v]) => el('p', {class: 'err', textContent: k + ': ' + v})),
+    rows.length ? el('div', {class: 'preview-list'}, ...rows) : el('p', {class: 'muted small', textContent: 'No changes.'}),
+    (p.changes || []).length > 40 ? el('p', {class: 'muted small', textContent: '… and ' + (p.changes.length - 40) + ' more'}) : null);
 }
 // Checkbox toggles: put the box back when the change is not confirmed.
 async function askToggle(e, what) {
@@ -7821,15 +11136,63 @@ async function load() {
   S = await api('GET', '/api/state' + (view === 'domains' && !(load.n++ % 6) ? '?ports=1' : ''));  // ports check every ~30s
   if (S.web_ports === null && prev) S.web_ports = prev;
   $('#login').hidden = true; $('#app').hidden = false;
+  setPending(S.pending);
   render();
   if (!load.started) { load.started = true; setView(); }
   if (!timer) timer = setInterval(() => {
     if (!document.hidden && view !== 'debug' && view !== 'settings' && ![...document.querySelectorAll('dialog')].some(x => x.open)) load().catch(() => {});
+    else if (PEND.length) loadPending();
     if (!document.hidden && view === 'monitor' && !$('#monDlg').open) loadMonitor();
     if (!document.hidden && view === 'security') { loadSecurity(); if (!$('#fwDlg').open) loadFirewall(); }
     if (!document.hidden && view === 'vpn' && ![...document.querySelectorAll('dialog')].some(x => x.open)) loadVpn();
     if (!document.hidden && view === 'network' && ![...document.querySelectorAll('dialog')].some(x => x.open)) loadNetwork();
   }, 5000);
+}
+
+// ---- changes waiting for confirmation (firewall, ...): applied now, reverted by the server unless kept in time
+const PEND_TEXT = {firewall: 'The new firewall is active.', nat: 'The new outbound NAT is active.', bridge_ips: 'The new bridge addresses are active.'};
+let PEND = [], pendTick = null, PEND_LEFT = {};
+function loadPending() { return api('GET', '/api/pending').then(r => setPending(r.pending)).catch(() => {}); }
+function setPending(list) {
+  list = list || [];
+  const key = l => l.map(p => p.component).join(',');
+  const same = key(list) === key(PEND);
+  PEND = list.map(p => Object.assign({}, p, {until: Date.now() + p.seconds * 1000}));
+  if (!same) renderPending();
+  if (PEND.length && !pendTick) pendTick = setInterval(tickPending, 1000);
+  tickPending();
+}
+function renderPending() {
+  const bar = $('#pendingBar');
+  bar.hidden = !PEND.length;
+  PEND_LEFT = {};
+  for (const p of PEND) PEND_LEFT[p.component] = el('b', {class: 'no-tr'});
+  bar.replaceChildren(...PEND.map(p => el('div', {class: 'card banner warn-banner'},
+    el('span', {textContent: PEND_TEXT[p.component] || p.what}), el('b', {textContent: 'Can you still reach this page?'}),
+    el('span', {textContent: 'It is reverted in'}), PEND_LEFT[p.component] || null, el('span', {textContent: 's unless you keep it.'}),
+    el('span', {class: 'spacer'}),
+    el('button', {type: 'button', textContent: 'Keep', onclick: () => endPending(p.component, 'confirm')}),
+    el('button', {type: 'button', class: 'ghost', textContent: 'Revert now', onclick: () => endPending(p.component, 'revert')}))));
+}
+function tickPending() {
+  const now = Date.now();
+  for (const p of PEND) {
+    const b = PEND_LEFT[p.component];
+    if (b) b.textContent = Math.max(0, Math.ceil((p.until - now) / 1000));
+  }
+  if (PEND.some(p => p.until < now - 1500)) loadPending().then(pendingReload);
+  if (!PEND.length && pendTick) { clearInterval(pendTick); pendTick = null; }
+}
+async function endPending(comp, action) {
+  try { const r = await api('POST', '/api/pending/' + comp + '/' + action, {});
+    if (r.problems && r.problems.length) flash(r.problems.join('; '), true); }
+  catch (e) { flash(e.message, true); }
+  await loadPending();
+  pendingReload();
+}
+function pendingReload() {  // the page shows the state that is active again
+  if (view === 'security') loadFirewall(true);
+  if (view === 'network') { loadNat(); loadBip(); }
 }
 
 function netLabel(iface) {
@@ -8526,6 +11889,7 @@ function renderVpn() {
   $('#wgState').replaceChildren(el('span', {class: 'chip ' + (WG.installed ? 'ok' : 'bad'), textContent: WG.installed ? 'installed' : 'not installed'}));
   $('#wgInstall').hidden = WG.installed; $('#wgInstall').disabled = job.state === 'pending';
   $('#wgNewTunnel').hidden = !WG.installed;
+  $('#wgRecoverRow').hidden = $('#wgRecoverHint').hidden = !WG.tunnels.length; $('#wgAutoRecover').checked = WG.auto_recover;
   $('#wgMsg').textContent = job.state === 'pending' || job.state === 'error' ? job.msg : !WG.installed ? 'WireGuard gives you secure access to this host and its guests from anywhere.' :
     !WG.tunnels.length ? 'No tunnel yet - click + New tunnel (the defaults are fine for most setups).' : '';
   $('#wgTunnels').replaceChildren(...WG.tunnels.map(t => {
@@ -8543,6 +11907,7 @@ function renderVpn() {
           await api('DELETE', '/api/wireguard/tunnels/' + t.id).catch(e => $('#wgMsg').textContent = e.message); loadVpn(); }})),
       el('p', {class: 'hint'}, 'Server public key: ', el('span', {class: 'mono', textContent: t.public_key}), ' ',
         el('button', {class: 'link', textContent: 'copy', onclick: () => navigator.clipboard.writeText(t.public_key)})),
+      wgHealth(t),
       el('div', {class: 'scroll'}, el('table', {},
         el('thead', {}, el('tr', {}, ...['', 'Peer', 'VPN address', 'Endpoint', 'Last handshake', 'Received / sent', ''].map(h => el('th', {textContent: h})))),
         el('tbody', {}, ...t.peers.map(p => {
@@ -8565,6 +11930,18 @@ function renderVpn() {
         t.peers.length ? null : el('p', {class: 'muted pad', textContent: 'No peers yet - add a device (phone, laptop) or a site (another router).'})));
   }));
 }
+// config file, interface, port, routes, systemd, last apply: open by itself when something is wrong
+function wgHealth(t) {
+  const items = t.health || [], bad = items.filter(h => h.status === 'fail' || h.status === 'warn').length;
+  const ul = el('ul', {class: 'checks'}); renderChecks(ul, items);
+  return el('details', {class: 'wg-health', open: bad > 0},
+    el('summary', {class: 'small' + (bad ? ' err' : ' muted'), textContent: bad ? 'Health: ' + bad + ' problem(s)' : 'Health: all checks pass'}), ul);
+}
+$('#wgAutoRecover').onchange = async e => {
+  if (!await askToggle(e, 'automatic recovery of WireGuard tunnels')) return;
+  try { await api('PUT', '/api/wireguard/settings', {auto_recover: e.target.checked}); flash('Saved'); }
+  catch (err) { e.target.checked = !e.target.checked; $('#wgMsg').textContent = err.message; }
+};
 function openWgTunnel(t) {
   wgTEdit = t ? t.id : null; const f = $('#wgTForm'), d = t || WG.defaults;
   $('#wgTTitle').textContent = t ? 'Edit tunnel ' + t.name : 'New tunnel'; $('#wgTErr').textContent = '';
@@ -8576,7 +11953,7 @@ $('#wgTForm').addEventListener('submit', async e => {
   e.preventDefault(); const f = e.target;
   const d = {name: f.name.value.trim(), port: f.port.value, address: f.address.value.trim(), endpoint: f.endpoint.value.trim(),
     client_routes: f.client_routes.value, dns: f.dns.value, nat: f.nat.checked, enabled: f.enabled.checked};
-  if (!await ask((wgTEdit ? 'Save tunnel ' : 'Create tunnel ') + d.name + '?', d.address + ', UDP ' + d.port + (d.enabled ? '. The tunnel is (re)started; connected peers stay connected.' : ' (disabled).'),
+  if (!await ask((wgTEdit ? 'Save tunnel ' : 'Create tunnel ') + d.name + '?', d.address + ', UDP ' + d.port + (d.enabled ? '. Only an address change restarts the tunnel; other changes are applied while it runs.' : ' (disabled).'),
     wgTEdit ? 'Save' : 'Create')) return;
   try { await api(wgTEdit ? 'PUT' : 'POST', '/api/wireguard/tunnels' + (wgTEdit ? '/' + wgTEdit : ''), d); $('#wgTDlg').close(); loadVpn(); }
   catch (err) { $('#wgTErr').textContent = err.message; }
@@ -8628,7 +12005,456 @@ $('#wgInstall').onclick = async () => { if (!await ask('Install WireGuard?', 'Ru
 // ---- Network: Proxmox SDN (zones, VNets, subnets with DHCP, IPAM, DNS)
 let SDN = null, sdnZEdit = null, sdnSEdit = null, sdnSVnet = null, sdnErr = '';
 const sdnState = s => s ? el('span', {class: 'chip warn', textContent: s, title: 'not applied yet - click Apply SDN changes'}) : null;
+// ---- DNS server (Network tab)
+let DNS = null, dnsDirty = false;
+async function loadDns() {
+  try { DNS = await api('GET', '/api/dns'); renderDns(); } catch (e) { $('#dnsErr').textContent = e.message; }
+}
+function dnsBridgeBoxes(box, checked, onlyIn) {
+  const brs = [...new Set(DNS.bridges.map(b => b.iface))].filter(b => !onlyIn || onlyIn.includes(b));
+  box.replaceChildren(...brs.map(b => el('label', {class: 'check'}, el('input', {type: 'checkbox', value: b, checked: checked.includes(b),
+    onchange: () => { dnsDirty = true; dnsMark(); if (box.id === 'dnsBridges') dnsRedirectBoxes(false); }}),
+    el('span', {class: 'no-tr', textContent: b + ' (' + DNS.bridges.filter(x => x.iface === b).map(x => x.ip).join(', ') + ')' + (DNS.bridges.some(x => x.iface === b && x.wan) ? ' · WAN' : '')}))));
+  if (!brs.length) box.replaceChildren(el('span', {class: 'muted small', textContent: 'no bridge with an IPv4 address'}));
+}
+const dnsChecked = id => [...document.querySelectorAll('#' + id + ' input:checked')].map(i => i.value);
+function dnsRedirectBoxes(fromSettings) {
+  const cur = fromSettings ? DNS.settings.redirect : dnsChecked('dnsRedirect');
+  dnsBridgeBoxes($('#dnsRedirect'), cur.filter(b => dnsChecked('dnsBridges').includes(b)), dnsChecked('dnsBridges'));
+  $('#dnsWanRow').hidden = !dnsChecked('dnsBridges').some(b => DNS.bridges.some(x => x.iface === b && x.wan));
+}
+function dnsMark() { $('#dnsDirty').textContent = dnsDirty ? 'unsaved changes' : ''; }
+function renderDns() {
+  const d = DNS.settings, st = DNS.status;
+  const chip = {active: ['ok', 'running'], off: ['', 'off'], failed: ['bad', 'failed'], inactive: ['bad', 'stopped']}[st.state] || ['bad', st.state];
+  $('#dnsState').replaceChildren(el('span', {class: 'chip ' + chip[0], textContent: chip[1]}),
+    ...st.listen.map(x => el('span', {class: 'chip mono', textContent: x.ip + ':53'})));
+  const items = [];
+  if (!DNS.dnsmasq) items.push({status: d.enabled ? 'fail' : 'info', name: 'dnsmasq is not installed', detail: (DNS.job || {}).state === 'pending' ? DNS.job.msg : 'Click Install dnsmasq (the default dnsmasq service is turned off).'});
+  for (const u of DNS.port53.filter(u => ['0.0.0.0', '*', '::'].includes(u.addr) && u.proc !== 'dnsmasq'))
+    items.push({status: 'warn', name: u.proc + ' listens on port 53 on all addresses', detail: 'The DNS server can not start while it does - stop it first.'});
+  if (st.journal) items.push({status: 'fail', name: 'The DNS server is not running', detail: st.journal});
+  const seen = new Set(); const uniq = items.filter(i => !seen.has(i.name) && seen.add(i.name));
+  $('#dnsChecks').hidden = !uniq.length; renderChecks($('#dnsChecks'), uniq);
+  $('#dnsInstall').hidden = DNS.dnsmasq;
+  if (dnsDirty) return;  // keep what the admin is typing (the tab refreshes every few seconds)
+  $('#dnsEnabled').checked = d.enabled; $('#dnsUpstream').value = d.upstream.join(', '); $('#dnsUpstream').placeholder = DNS.resolvers.join(', ');
+  $('#dnsCache').value = d.cache_size; $('#dnsDomain').value = d.domain; $('#dnsDhcpNames').checked = d.dhcp_names;
+  $('#dnsForwards').value = d.forwards.map(f => f.domain + ' = ' + f.servers.join(', ')).join('\n');
+  $('#dnsHosts').value = d.hosts.map(h => h.name + ' ' + h.ip).join('\n');
+  $('#dnsLog').checked = d.log_queries; $('#dnsAllowWan').checked = d.allow_wan;
+  dnsBridgeBoxes($('#dnsBridges'), d.bridges); dnsRedirectBoxes(true); dnsMark();
+}
+for (const id of ['dnsEnabled', 'dnsUpstream', 'dnsCache', 'dnsDomain', 'dnsDhcpNames', 'dnsForwards', 'dnsHosts', 'dnsLog', 'dnsAllowWan'])
+  $('#' + id).addEventListener('input', () => { dnsDirty = true; dnsMark(); });
+$('#dnsRedirect').addEventListener('change', () => { dnsDirty = true; dnsMark(); });
+function dnsForm() {
+  const lines = id => $('#' + id).value.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  return {enabled: $('#dnsEnabled').checked, bridges: dnsChecked('dnsBridges'), redirect: dnsChecked('dnsRedirect'),
+    upstream: $('#dnsUpstream').value.split(/[\s,]+/).filter(Boolean), cache_size: +$('#dnsCache').value || 0,
+    domain: $('#dnsDomain').value.trim(), dhcp_names: $('#dnsDhcpNames').checked, log_queries: $('#dnsLog').checked,
+    allow_wan: $('#dnsAllowWan').checked,
+    forwards: lines('dnsForwards').map(l => { const [dom, srv] = l.split('='); return {domain: (dom || '').trim(), servers: (srv || '').split(/[\s,]+/).filter(Boolean)}; }),
+    hosts: lines('dnsHosts').map(l => { const [name, ip] = l.split(/\s+/); return {name, ip}; })};
+}
+$('#dnsSave').onclick = async () => {
+  $('#dnsErr').textContent = ''; const data = dnsForm();
+  let pv;
+  try { pv = await api('PUT', '/api/dns?dry_run=1', data); } catch (e) { $('#dnsErr').textContent = e.message; return; }
+  if (!await ask(data.enabled ? 'Apply the DNS server settings?' : 'Turn the DNS server off?', 'It takes effect now.', 'Apply', !data.enabled, previewBox(pv))) return;
+  try { DNS = Object.assign(DNS, await api('PUT', '/api/dns', data)); dnsDirty = false; flash('Saved'); } catch (e) { $('#dnsErr').textContent = e.message; return; }
+  loadDns();
+};
+$('#dnsInstall').onclick = async () => {
+  if (!await ask('Install dnsmasq?', 'Runs: apt-get install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).', 'Install')) return;
+  try { await api('POST', '/api/sdn/install', {}); } catch (e) { flash(e.message, true); }
+  setTimeout(loadDns, 2500);
+};
+$('#dnsTest').onclick = async () => {
+  const name = $('#dnsTestName').value.trim(); if (!name) return;
+  $('#dnsTestOut').textContent = '…';
+  try { const r = await api('POST', '/api/dns/test', {name});
+    $('#dnsTestOut').textContent = r.server + ': ' + (r.answers.length ? r.answers.join(', ') : r.result) + ' (' + r.ms + ' ms)'; }
+  catch (e) { $('#dnsTestOut').textContent = e.message; }
+};
+$('#dnsTestName').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#dnsTest').click(); } });
+$('#dhcpDnsSelf').onclick = () => { const f = $('#dhcpForm'), ip = DNS && DNS.status.listen.find(x => x.bridge === f.bridge.value); if (ip) f.dns.value = ip.ip; };
+
+// ---- extra bridge addresses (Network tab)
+let BIP = null, bipEditing = null;
+async function loadBip() {
+  try { BIP = await api('GET', '/api/bridge-ips'); renderBip(); $('#bipErr').textContent = ''; } catch (e) { $('#bipErr').textContent = e.message; }
+}
+function renderBip() {
+  const on = BIP.entries.filter(b => b.enabled);
+  $('#bipState').replaceChildren(on.length ? el('span', {class: 'chip ok', textContent: on.length + ' active'}) : el('span', {class: 'chip', textContent: 'none'}));
+  $('#bipBox').hidden = !BIP.entries.length;
+  const items = [];
+  if (BIP.entries.length && !BIP.persist.writes) items.push({status: 'info', name: 'Not written to ' + BIP.persist.file, detail: BIP.persist.why});
+  $('#bipChecks').hidden = !items.length; renderChecks($('#bipChecks'), items);
+  $('#bipRows').replaceChildren(...BIP.entries.map(b => {
+    const s = BIP.status[b.id] || {};
+    return el('tr', {class: b.enabled ? '' : 'off'},
+      el('td', {}, el('input', {type: 'checkbox', class: 'switch', checked: b.enabled, title: b.enabled ? 'Disable' : 'Enable',
+        onchange: async e => { if (await askToggle(e, b.cidr + ' on ' + b.bridge)) saveBip(b.id, Object.assign({}, b, {enabled: e.target.checked}), true); }})),
+      el('td', {class: 'mono', textContent: b.bridge}),
+      el('td', {class: 'mono'}, el('b', {textContent: b.cidr}), b.cidr.split('/')[0] === BIP.via ? el('span', {class: 'chip warn', title: 'you opened this page through this address', textContent: 'this page'}) : null),
+      el('td', {class: 'names'}, el('span', {class: 'no-tr', textContent: b.label || '—'}), b.comment ? el('span', {class: 'alias no-tr', textContent: b.comment}) : null),
+      el('td', {}, !b.enabled ? null : el('span', {class: 'chip ' + (s.runtime ? 'ok' : 'bad'), textContent: s.runtime ? 'active' : 'missing'}),
+        b.enabled && BIP.persist.writes ? el('span', {class: 'chip ' + (s.persistent ? '' : 'warn'), title: s.persistent ? 'listed by ifquery' : 'not listed by ifquery - pve-gateway re-adds it at start',
+          textContent: s.persistent ? 'kept after reboot' : 'not in ifquery'}) : null,
+        (s.users || []).length ? el('span', {class: 'chip', title: s.users.join('; '), textContent: 'in use'}) : null),
+      el('td', {class: 'num'},
+        el('button', {class: 'link', textContent: 'Edit', onclick: () => openBip(b)}),
+        el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveBip(b.id, null)})));
+  }));
+}
+function openBip(b) {
+  bipEditing = b; const f = $('#bipForm'); $('#bipFErr').textContent = '';
+  $('#bipTitle').textContent = b ? 'Edit bridge address' : 'New bridge address';
+  f.bridge.replaceChildren(...BIP.ifaces.map(i => { const nets = BIP.networks.filter(n => n.iface === i);
+    return el('option', {value: i, textContent: i + (nets.length ? ' — ' + nets.map(n => n.cidr).join(', ') : '') + (nets.some(n => n.wan) ? ' · WAN' : '')}); }));
+  f.bridge.value = b ? b.bridge : (BIP.ifaces.find(i => i.startsWith('vmbr') && !BIP.networks.some(n => n.iface === i && n.wan)) || BIP.ifaces[0]);
+  f.cidr.value = b ? b.cidr : ''; f.label.value = b ? b.label : ''; f.comment.value = b ? b.comment : '';
+  f.enabled.checked = b ? b.enabled : true; f.force.checked = false;
+  $('#bipDlg').showModal();
+}
+async function saveBip(id, data, isToggle) {
+  const url = id ? '/api/bridge-ips/' + id : '/api/bridge-ips', method = data === null ? 'DELETE' : id ? 'PUT' : 'POST';
+  const fail = e => { if ($('#bipDlg').open) $('#bipFErr').textContent = e.message; else flash(e.message, true); loadBip(); return false; };
+  let pv;
+  try { pv = await api(method, url + '?dry_run=1', data || undefined); } catch (e) { return fail(e); }
+  const text = (pv.confirm || []).includes('bridge_ips') ? 'It takes effect now. Confirm within 60 s, or the previous addresses come back.' : 'It takes effect now.';
+  if (!await ask(data === null ? 'Remove this address from the bridge?' : 'Apply the bridge address?', text, data === null ? 'Remove' : 'Apply', data === null, previewBox(pv))) { loadBip(); return false; }
+  try { await api(method, url, data || undefined); flash('Saved'); } catch (e) { return fail(e); }
+  loadBip(); loadPending(); return true;
+}
+$('#bipAdd').onclick = () => openBip(null);
+$('#bipForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target;
+  const data = {bridge: f.bridge.value, cidr: f.cidr.value.trim(), label: f.label.value.trim(), comment: f.comment.value.trim(),
+    enabled: f.enabled.checked, force: f.force.checked};
+  if (await saveBip(bipEditing && bipEditing.id, data)) $('#bipDlg').close();
+});
+
+// ---- native DHCP (Network tab)
+let DHCP = null, dhcpEditing = null, dhcpRNet = null, dhcpREditing = null;
+const DHCP_FILTER = {}, DHCP_PROBE = {};
+async function loadDhcp() {
+  try { DHCP = await api('GET', '/api/dhcp'); renderDhcp(); $('#dhcpErr').textContent = ''; } catch (e) { $('#dhcpErr').textContent = e.message; }
+  if (DHCP && DHCP.job && DHCP.job.state === 'pending' && view === 'network') setTimeout(loadDhcp, 1500);
+}
+const ip2n = ip => ip.split('.').reduce((a, x) => a * 256 + +x, 0);
+const n2ip = n => [24, 16, 8, 0].map(s => Math.floor(n / 2 ** s) % 256).join('.');
+function fmtLeft(t) {
+  const s = t - Date.now() / 1000;
+  return s <= 0 ? '' : s < 3600 ? Math.ceil(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' d';
+}
+function renderDhcp() {
+  const d = DHCP, job = d.job || {};
+  const on = d.networks.filter(n => n.enabled);
+  $('#dhcpState').replaceChildren(on.length ? el('span', {class: 'chip ok', textContent: on.length + ' active'}) : el('span', {class: 'chip', textContent: 'none'}));
+  $('#dhcpInstall').hidden = d.dnsmasq; $('#dhcpInstall').disabled = job.state === 'pending';
+  const items = [];
+  if (!d.dnsmasq) items.push({status: on.length ? 'fail' : 'info', name: 'dnsmasq is not installed', detail: job.state === 'pending' ? job.msg : 'Click Install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).'});
+  for (const u of d.port67.filter(u => !u.dev && u.proc !== 'dnsmasq'))
+    items.push({status: 'warn', name: u.proc + ' listens on UDP 67 on all interfaces', detail: 'Native DHCP can not start while it does - stop it first.'});
+  $('#dhcpChecks').hidden = !items.length; renderChecks($('#dhcpChecks'), items);
+  const act = document.activeElement, nid = act && act.dataset && act.dataset.nid;  // keep typing in a search box
+  $('#dhcpNets').replaceChildren(...d.networks.map(dhcpCard));
+  const box = nid && $('#dhcpNets').querySelector('input[data-nid="' + nid + '"]');
+  if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+}
+function dhcpCard(n) {
+  const st = DHCP.status[n.id] || {leases: []}, res = n.reservations;
+  const leaseBy = {}; for (const l of st.leases) if (!leaseBy[l.mac] || l.state === 'active') leaseBy[l.mac] = l;
+  const nicBy = {}; for (const x of DHCP.nics) nicBy[x.mac] = x;
+  const rows = res.map(r => ({kind: 'reserved', ip: r.ip, mac: r.mac, hostname: r.hostname, name: r.name, r, l: leaseBy[r.mac]}))
+    .concat(st.leases.filter(l => !res.some(r => r.mac === l.mac)).map(l => ({kind: l.state === 'active' ? 'lease' : 'expired', ip: l.ip, mac: l.mac, hostname: l.hostname, l})));
+  rows.sort((a, b) => ip2n(a.ip) - ip2n(b.ip));
+  const q = (DHCP_FILTER[n.id] || '').toLowerCase();
+  const guestOf = row => { const g = nicBy[row.mac]; return g ? (g.name || '') + ' · ' + g.vmid + ' ' + g.nic : ''; };
+  const shown = rows.filter(row => !q || [row.ip, row.mac, row.hostname, row.name || '', guestOf(row)].join(' ').toLowerCase().includes(q));
+  const chip = {active: ['ok', 'running'], off: ['', 'off'], failed: ['bad', 'failed'], inactive: ['bad', 'stopped']}[st.state] || ['bad', st.state];
+  const probe = DHCP_PROBE[n.id];
+  const tbody = el('tbody', {}, ...shown.map(row => {
+    const g = nicBy[row.mac], l = row.l, online = l && l.state === 'active';
+    return el('tr', {class: row.kind === 'expired' ? 'off' : ''},
+      el('td', {class: 'mono', textContent: row.ip}),
+      el('td', {class: 'mono small', textContent: row.mac}),
+      el('td', {class: 'names'}, el('span', {class: 'no-tr', textContent: row.hostname || '—'}), row.name ? el('span', {class: 'alias no-tr', textContent: row.name}) : null),
+      el('td', {class: 'small no-tr', textContent: g ? (g.name || '') + ' (' + g.vmid + ', ' + g.nic + ')' : ''}),
+      el('td', {}, row.kind === 'reserved' ? el('span', {class: 'chip ok', textContent: 'reserved'}) : row.kind === 'lease' ? el('span', {class: 'chip', textContent: 'lease'}) : el('span', {class: 'chip', textContent: 'expired'}),
+        online && row.kind === 'reserved' && l.ip !== row.ip ? el('span', {class: 'chip warn', title: 'the guest still uses its old lease until it renews', textContent: 'now ' + l.ip}) : null),
+      el('td', {class: 'small', textContent: online ? (l.expires ? fmtLeft(l.expires) : 'never') : row.kind === 'expired' && l.last ? new Date(l.last * 1000).toLocaleDateString() : ''}),
+      el('td', {class: 'num'},
+        row.kind === 'reserved' ? el('button', {class: 'link', textContent: 'Edit', onclick: () => openDhcpRes(n, row.r)}) : el('button', {class: 'link', textContent: 'Reserve', onclick: () => openDhcpRes(n, null, row)}),
+        online ? el('button', {class: 'link', textContent: 'Release', onclick: () => releaseLease(n, l)}) : null,
+        row.kind === 'reserved' ? el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveDhcp('/api/dhcp/' + n.id + '/reservations/' + row.r.id, null, 'Delete the reservation of ' + row.ip + '?')}) : null));
+  }));
+  const search = el('input', {placeholder: 'search IP, MAC, hostname, VM', spellcheck: false, value: DHCP_FILTER[n.id] || '', style: 'width:240px',
+    oninput: e => { DHCP_FILTER[n.id] = e.target.value; renderDhcp(); }});
+  search.dataset.nid = n.id;
+  const card = el('div', {class: 'card dhcp-card'},
+    el('div', {class: 'sub-head dhcp-head'},
+      el('input', {type: 'checkbox', class: 'switch', checked: n.enabled, title: n.enabled ? 'Disable' : 'Enable',
+        onchange: async e => { if (await askToggle(e, 'DHCP on ' + n.bridge)) saveDhcp('/api/dhcp/' + n.id, Object.assign({}, n, {enabled: e.target.checked}), null, true); }}),
+      el('b', {class: 'mono', textContent: n.bridge}),
+      el('span', {class: 'mono small', textContent: n.start + ' – ' + n.end}),
+      el('span', {class: 'chip ' + chip[0], textContent: chip[1]}),
+      n.known_only ? el('span', {class: 'chip warn', textContent: 'reserved MACs only'}) : null,
+      st.pool ? el('span', {class: 'muted small', textContent: st.used + ' / ' + st.pool + ' leased'}) : null,
+      el('span', {class: 'spacer'}),
+      el('button', {class: 'link', textContent: 'Check for other DHCP servers', onclick: () => probeDhcp(n)}),
+      el('button', {class: 'link', textContent: 'Edit', onclick: () => openDhcp(n)}),
+      el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveDhcp('/api/dhcp/' + n.id, null, 'Stop DHCP on ' + n.bridge + ' and delete its settings?')})),
+    el('p', {class: 'meta no-tr', textContent: 'gateway ' + (n.gateway || '—') + ' · DNS ' + (n.dns.join(', ') || '—') + ' · ' + n.lease_time + (n.domain ? ' · ' + n.domain : '') + (n.exclusions.length ? ' · excl. ' + n.exclusions.join(', ') : '') + (n.comment ? ' · ' + n.comment : '')}),
+    st.journal ? el('pre', {class: 'small', textContent: st.journal}) : null,
+    probe ? el('p', {class: probe.err ? 'err' : 'small'}, probe.err || (probe.offers.length ? null : 'No DHCP server answered.'),
+      ...(probe.offers || []).map(o => el('span', {class: 'chip ' + (o.this_host ? 'ok' : 'bad'), title: 'offered ' + o.offer,
+        textContent: o.server + (o.this_host ? ' (this host)' : ' (another server!)')}))) : null,
+    el('div', {class: 'sub-head dhcp-tools'}, search, el('span', {class: 'spacer'}), exportMenu(n),
+      el('button', {class: 'ghost', textContent: 'Import…', onclick: () => openImport(n)}),
+      el('button', {class: 'ghost', textContent: '+ Reservation', onclick: () => openDhcpRes(n, null)})),
+    el('div', {class: 'scroll'}, el('table', {},
+      el('thead', {}, el('tr', {}, ...['IP', 'MAC', 'Hostname', 'Guest', 'Status', 'Expires', ''].map(h => el('th', {textContent: h})))),
+      tbody)),
+    !rows.length ? el('p', {class: 'muted small', textContent: 'No leases or reservations yet.'}) : null);
+  return card;
+}
+// import / export of reservations
+let IMP = {net: null, text: '', preview: null};
+const IMP_CHIP = {add: 'ok', update: 'warn', unchanged: '', conflict: 'bad', skip: ''};
+function openImport(n) {
+  IMP = {net: n, text: '', preview: null}; const f = $('#dhcpImpForm');
+  f.reset(); $('#dhcpImpTitle').textContent = 'Import reservations · ' + n.bridge;
+  $('#dhcpImpSum').textContent = ''; $('#dhcpImpErr').textContent = ''; $('#dhcpImpBox').hidden = true; $('#dhcpImpGo').disabled = true;
+  $('#dhcpImpDlg').showModal();
+}
+function impBody(mode, rows) {
+  const f = $('#dhcpImpForm');
+  return {text: IMP.text, format: f.format.value, only_active: f.only_active.checked, keep_existing: f.keep_existing.checked,
+    reserve_all: f.reserve_all.checked, mode, rows};
+}
+async function impPreview() {
+  $('#dhcpImpErr').textContent = ''; $('#dhcpImpGo').disabled = true;
+  if (!IMP.text) return;
+  try { IMP.preview = await api('POST', '/api/dhcp/' + IMP.net.id + '/import', impBody('preview')); }
+  catch (e) { IMP.preview = null; $('#dhcpImpBox').hidden = true; $('#dhcpImpSum').textContent = ''; $('#dhcpImpErr').textContent = e.message; return; }
+  renderImport();
+}
+function renderImport() {
+  const p = IMP.preview, c = p.counts;
+  $('#dhcpImpSum').replaceChildren(el('span', {textContent: 'Format: ' + p.format}),
+    ...['add', 'update', 'unchanged', 'conflict', 'skip'].filter(k => c[k]).map(k => el('span', {class: 'imp-count'},
+      el('span', {class: 'chip ' + (IMP_CHIP[k] || ''), textContent: k}), el('b', {textContent: c[k]}))));
+  $('#dhcpImpBox').hidden = !p.rows.length;
+  $('#dhcpImpRows').replaceChildren(...p.rows.map(r => el('tr', {class: ['conflict', 'skip', 'unchanged'].includes(r.action) ? 'off' : ''},
+    el('td', {}, el('input', {type: 'checkbox', checked: r.selected, disabled: !['add', 'update'].includes(r.action), onchange: e => { r.selected = e.target.checked; impCount(); }})),
+    el('td', {class: 'num muted', textContent: r.n}),
+    el('td', {class: 'mono', textContent: r.ip}),
+    el('td', {class: 'mono small', textContent: r.mac}),
+    el('td', {class: 'no-tr', textContent: r.hostname}),
+    el('td', {class: 'small no-tr', textContent: [r.name, r.guest].filter(Boolean).join(' · ')}),
+    el('td', {}, el('span', {class: 'chip ' + (IMP_CHIP[r.action] || ''), textContent: r.action})),
+    el('td', {class: 'small'}, ...[r.reason, r.note, r.note2].filter(Boolean).map(t => el('div', {textContent: t}))))));
+  impCount();
+}
+function impCount() {
+  const n = IMP.preview ? IMP.preview.rows.filter(r => r.selected).length : 0;
+  $('#dhcpImpGo').disabled = !n; $('#dhcpImpGo').textContent = n ? 'Import ' + n : 'Import';
+}
+$('#dhcpImpForm').file.addEventListener('change', e => {
+  const file = e.target.files[0]; IMP.text = ''; IMP.preview = null;
+  if (!file) return;
+  if (file.size > 2 * 1048576) { $('#dhcpImpErr').textContent = 'the file is too large (max 2 MB)'; return; }
+  const rd = new FileReader();
+  rd.onload = () => { IMP.text = String(rd.result || ''); impPreview(); };
+  rd.readAsText(file);
+});
+for (const k of ['format', 'only_active', 'keep_existing', 'reserve_all']) $('#dhcpImpForm')[k].addEventListener('change', impPreview);
+$('#dhcpImpForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const rows = IMP.preview.rows.filter(r => r.selected).map(r => r.n);
+  if (!await ask('Import ' + rows.length + ' reservation(s) into ' + IMP.net.bridge + '?', 'A safety backup is taken first (Settings > Backups). dnsmasq reloads its reservations; nothing else changes.', 'Import')) return;
+  try { const r = await api('POST', '/api/dhcp/' + IMP.net.id + '/import', impBody('apply', rows));
+    flash('Imported: ' + r.added + ' new, ' + r.updated + ' changed'); $('#dhcpImpDlg').close(); }
+  catch (err) { $('#dhcpImpErr').textContent = err.message; }
+  loadDhcp();
+});
+function exportMenu(n) {
+  return el('select', {class: 'export-sel', title: 'Download the reservations', onchange: e => {
+    const [fmt, leases] = e.target.value.split(':'); e.target.value = '';
+    if (!fmt) return;
+    const a = el('a', {href: '/api/dhcp/' + n.id + '/export?format=' + fmt + (leases ? '&leases=1' : ''), download: ''});
+    document.body.append(a); a.click(); a.remove(); }},
+    el('option', {value: '', textContent: 'Export…'}),
+    el('option', {value: 'csv', textContent: 'CSV'}), el('option', {value: 'csv:1', textContent: 'CSV with leases'}),
+    el('option', {value: 'json', textContent: 'JSON'}), el('option', {value: 'json:1', textContent: 'JSON with leases'}),
+    el('option', {value: 'dnsmasq', textContent: 'dnsmasq (dhcp-host=)'}));
+}
+
+async function saveDhcp(url, data, question, isToggle) {
+  const method = data === null ? 'DELETE' : /\/[0-9a-f]+$/.test(url) ? 'PUT' : 'POST';
+  const dlg = [...document.querySelectorAll('#dhcpDlg, #dhcpRDlg')].find(x => x.open), errEl = dlg && dlg.querySelector('.err');
+  const fail = e => { if (errEl) errEl.textContent = e.message; else flash(e.message, true); loadDhcp(); return false; };
+  let pv;
+  try { pv = await api(method, url + '?dry_run=1', data || undefined); } catch (e) { return fail(e); }
+  if (!isToggle && !await ask(question || 'Apply the DHCP change?', 'It takes effect now.', data === null ? 'Delete' : 'Apply', data === null, previewBox(pv))) { loadDhcp(); return false; }
+  try { await api(method, url, data || undefined); flash('Saved'); } catch (e) { return fail(e); }
+  loadDhcp(); return true;
+}
+function openDhcp(n) {
+  dhcpEditing = n; const f = $('#dhcpForm'); $('#dhcpFErr').textContent = '';
+  $('#dhcpTitle').textContent = n ? 'DHCP on ' + n.bridge : 'DHCP on a bridge';
+  const used = DHCP.networks.filter(x => !n || x.id !== n.id).map(x => x.bridge);
+  const brs = [...new Set(DHCP.bridges.map(b => b.iface))].filter(b => !used.includes(b));
+  f.bridge.replaceChildren(...brs.map(b => { const nets = DHCP.bridges.filter(x => x.iface === b);
+    return el('option', {value: b, disabled: nets.some(x => x.sdn), textContent: b + ' — ' + nets.map(x => x.cidr).join(', ') + (nets.some(x => x.wan) ? ' · WAN' : '') + (nets.some(x => x.sdn) ? ' · SDN DHCP' : '')}); }));
+  f.bridge.disabled = !!n;
+  if (n) f.bridge.value = n.bridge; else { const lan = brs.find(b => !DHCP.wan.includes(b) && !DHCP.bridges.some(x => x.iface === b && x.sdn)); if (lan) f.bridge.value = lan; }
+  for (const k of ['start', 'end', 'gateway', 'lease_time', 'domain', 'comment']) f[k].value = n ? n[k] || '' : '';
+  f.dns.value = n ? n.dns.join(', ') : ''; f.dns.placeholder = DHCP.resolvers.join(', ');
+  f.exclusions.value = n ? n.exclusions.join('\n') : '';
+  f.known_only.checked = n ? n.known_only : false; f.allow_wan.checked = n ? n.allow_wan : false; f.enabled.checked = n ? n.enabled : true;
+  if (!n) dhcpSuggest(); dhcpWan(); $('#dhcpDlg').showModal();
+}
+function dhcpSuggest() {  // a /24 gets .100-.200; smaller networks most of their addresses
+  const f = $('#dhcpForm'), b = DHCP.bridges.find(x => x.iface === f.bridge.value);
+  if (!b) return;
+  const [ip, bits] = b.cidr.split('/'), size = 2 ** (32 - +bits), net = ip2n(ip) - ip2n(ip) % size;
+  const a = size >= 256 ? net + 100 : net + Math.ceil(size / 2), z = size >= 256 ? net + 200 : net + size - 2;
+  f.start.value = n2ip(a); f.end.value = n2ip(z); f.gateway.placeholder = ip;
+}
+function dhcpWan() {
+  const f = $('#dhcpForm'); f.querySelector('.dhcp-wan').hidden = !DHCP.wan.includes(f.bridge.value);
+  $('#dhcpDnsSelf').hidden = !(DNS && DNS.status.listen.some(x => x.bridge === f.bridge.value));
+}
+$('#dhcpForm').bridge.addEventListener('change', () => { dhcpSuggest(); dhcpWan(); });
+$('#dhcpForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target;
+  const data = {bridge: f.bridge.value, start: f.start.value.trim(), end: f.end.value.trim(), gateway: f.gateway.value.trim(),
+    dns: f.dns.value.split(/[\s,]+/).filter(Boolean), lease_time: f.lease_time.value.trim() || '12h', domain: f.domain.value.trim(),
+    exclusions: f.exclusions.value.split(/[\s,]+/).filter(Boolean), comment: f.comment.value.trim(),
+    known_only: f.known_only.checked, allow_wan: f.allow_wan.checked, enabled: f.enabled.checked};
+  if (await saveDhcp(dhcpEditing ? '/api/dhcp/' + dhcpEditing.id : '/api/dhcp', data, (dhcpEditing ? 'Save DHCP on ' : 'Start DHCP on ') + data.bridge + '?')) $('#dhcpDlg').close();
+});
+function openDhcpRes(n, r, from) {
+  dhcpRNet = n; dhcpREditing = r; const f = $('#dhcpRForm'); $('#dhcpRErr').textContent = '';
+  $('#dhcpRTitle').textContent = (r ? 'Edit reservation' : 'New reservation') + ' · ' + n.bridge;
+  const list = DHCP.nics.filter(x => x.bridge === n.bridge);
+  f.guest.replaceChildren(el('option', {value: '', textContent: list.length ? 'type the MAC yourself' : 'no guest on this bridge - type the MAC'}),
+    ...list.map((x, i) => el('option', {value: i, textContent: (x.name || x.vmid) + ' · ' + x.vmid + ' ' + x.nic + ' (' + x.mac + ')'})));
+  const src = r || from || {};
+  f.mac.value = src.mac || ''; f.ip.value = src.ip || ''; f.hostname.value = src.hostname || ''; f.name.value = (r && r.name) || '';
+  const g = list.findIndex(x => x.mac === f.mac.value); f.guest.value = g >= 0 ? g : '';
+  f.guest.onchange = () => { const x = list[f.guest.value]; if (x) { f.mac.value = x.mac; if (!f.name.value) f.name.value = x.name || '';
+    if (!f.hostname.value) f.hostname.value = (x.name || '').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 63); } };
+  $('#dhcpRDlg').showModal();
+}
+$('#dhcpRForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target, n = dhcpRNet;
+  const g = DHCP.nics.find(x => x.mac === f.mac.value.trim().toLowerCase().replace(/-/g, ':') && x.bridge === n.bridge);
+  const data = {mac: f.mac.value.trim(), ip: f.ip.value.trim(), hostname: f.hostname.value.trim(), name: f.name.value.trim(),
+    vmid: g ? g.vmid : (dhcpREditing && dhcpREditing.vmid) || '', nic: g ? g.nic : (dhcpREditing && dhcpREditing.nic) || ''};
+  const url = '/api/dhcp/' + n.id + '/reservations' + (dhcpREditing ? '/' + dhcpREditing.id : '');
+  if (await saveDhcp(url, data, 'Reserve ' + data.ip + ' for ' + data.mac + '?')) $('#dhcpRDlg').close();
+});
+async function releaseLease(n, l) {
+  if (!await ask('Release the lease of ' + l.ip + '?', 'The address is only freed on the server: the guest keeps using it until it renews. Use it for devices that are gone.', 'Release', true)) return;
+  try { await api('POST', '/api/dhcp/' + n.id + '/release', {ip: l.ip, mac: l.mac}); flash('Released'); } catch (e) { flash(e.message, true); }
+  loadDhcp();
+}
+async function probeDhcp(n) {
+  if (!await ask('Check for other DHCP servers on ' + n.bridge + '?', 'Sends one DHCP request from this host on the bridge and lists every server that answers, pve-gateway included. Takes 3 seconds; nothing is changed.', 'Check')) return;
+  DHCP_PROBE[n.id] = {offers: [], err: ''}; flash('Checking…');
+  try { DHCP_PROBE[n.id] = await api('POST', '/api/dhcp/' + n.id + '/probe', {}); } catch (e) { DHCP_PROBE[n.id] = {offers: [], err: e.message}; }
+  renderDhcp();
+}
+$('#dhcpAdd').onclick = () => openDhcp(null);
+$('#dhcpInstall').onclick = async () => {
+  if (!await ask('Install dnsmasq?', 'Runs: apt-get install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).', 'Install')) return;
+  try { await api('POST', '/api/sdn/install', {}); } catch (e) { flash(e.message, true); }
+  loadDhcp();
+};
+
+// ---- outbound NAT (Network tab)
+let NAT = null, natEditing = null;
+async function loadNat() {
+  try { NAT = await api('GET', '/api/nat'); renderNat(); $('#natErr').textContent = ''; } catch (e) { $('#natErr').textContent = e.message; }
+}
+function natIfaceLabel(i) {
+  const ips = NAT.networks.filter(n => n.iface === i);
+  return i + (ips.length ? ' — ' + ips.map(n => n.ip).join(', ') : '') + (ips.some(n => n.wan) ? ' · WAN' : '');
+}
+function renderNat() {
+  const on = NAT.rules.filter(n => n.enabled);
+  $('#natState').replaceChildren(on.length ? el('span', {class: 'chip ok', textContent: on.length + ' active'}) : el('span', {class: 'chip', textContent: 'none'}));
+  $('#natBox').hidden = !NAT.rules.length;
+  const items = [];
+  if (on.length && !NAT.ip_forward) items.push({status: 'fail', name: 'net.ipv4.ip_forward is off', detail: 'Guests can not reach the internet through this host - click Re-apply on the Ports tab.'});
+  for (const c of NAT.conflicts) items.push({status: 'warn', name: 'Other NAT rule for ' + c.name, detail: c.rule + ' - matches the same traffic; the pve-gateway rule runs first, remove the other one if it is not needed'});
+  $('#natChecks').hidden = !items.length; renderChecks($('#natChecks'), items);
+  $('#natRows').replaceChildren(...NAT.rules.map(n => {
+    const c = NAT.counters[n.id];
+    return el('tr', {class: n.enabled ? '' : 'off'},
+      el('td', {}, el('input', {type: 'checkbox', class: 'switch', checked: n.enabled, title: n.enabled ? 'Disable' : 'Enable',
+        onchange: async e => { if (await askToggle(e, 'outbound NAT ' + (n.name || n.source))) saveNat(n.id, Object.assign({}, n, {enabled: e.target.checked})); }})),
+      el('td', {class: 'names'}, el('b', {class: 'no-tr', textContent: n.name || '—'}), n.comment ? el('span', {class: 'alias no-tr', textContent: n.comment}) : null),
+      el('td', {class: 'mono', textContent: n.source}),
+      el('td', {class: 'mono', textContent: n.out_iface}),
+      el('td', {}, n.mode === 'snat' ? el('span', {class: 'mono', textContent: 'SNAT ' + n.snat_ip}) : el('span', {textContent: 'Masquerade'})),
+      el('td', {class: 'num small', textContent: c ? c[0] + ' · ' + fmtBytes(c[1]) : '—'}),
+      el('td', {class: 'num'},
+        el('button', {class: 'link', textContent: 'Edit', onclick: () => openNat(n)}),
+        el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveNat(n.id, null)})));
+  }));
+}
+function natSnatIps() {
+  const f = $('#natForm'), cur = f.snat_ip.value || (natEditing && natEditing.snat_ip);
+  f.snat_ip.replaceChildren(...NAT.networks.filter(n => n.iface === f.out_iface.value).map(n => el('option', {value: n.ip, textContent: n.ip})));
+  if (cur && [...f.snat_ip.options].some(o => o.value === cur)) f.snat_ip.value = cur;
+  f.querySelector('.snat-only').hidden = f.mode.value !== 'snat';
+}
+function openNat(n) {
+  natEditing = n; const f = $('#natForm'); $('#natFErr').textContent = '';
+  $('#natTitle').textContent = n ? 'Edit NAT rule' : 'New NAT rule';
+  f.out_iface.replaceChildren(...NAT.ifaces.map(i => el('option', {value: i, textContent: natIfaceLabel(i)})));
+  const wan = (NAT.networks.find(x => x.wan) || {}).iface;
+  $('#natNets').replaceChildren(...NAT.networks.filter(x => !x.wan).map(x => el('option', {value: x.network, label: x.iface})));
+  f.name.value = n ? n.name : ''; f.source.value = n ? n.source : ''; f.out_iface.value = n ? n.out_iface : wan || NAT.ifaces[0] || '';
+  f.mode.value = n ? n.mode : 'masquerade'; f.comment.value = n ? n.comment : ''; f.enabled.checked = n ? n.enabled : true;
+  f.snat_ip.value = ''; natSnatIps(); $('#natDlg').showModal();
+}
+async function saveNat(id, data) {
+  const url = id ? '/api/nat/' + id : '/api/nat', method = data === null ? 'DELETE' : id ? 'PUT' : 'POST';
+  let pv;
+  try { pv = await api(method, url + '?dry_run=1', data || undefined); }
+  catch (e) { if ($('#natDlg').open) $('#natFErr').textContent = e.message; else flash(e.message, true); loadNat(); return false; }
+  const extra = previewBox(pv);
+  for (const c of pv.conflicts || []) extra.append(el('p', {class: 'small warn-text', textContent: 'Other NAT rule for the same traffic: ' + c.rule}));
+  const title = data === null ? 'Delete this NAT rule?' : 'Apply the NAT rule?';
+  const text = (pv.confirm || []).includes('nat') ? 'It takes effect now. Confirm within 60 s, or the previous NAT rules come back.' : 'It takes effect now.';
+  if (!await ask(title, text, data === null ? 'Delete' : 'Apply', data === null, extra)) { loadNat(); return false; }
+  try { await api(method, url, data || undefined); flash('Saved'); }
+  catch (e) { if ($('#natDlg').open) $('#natFErr').textContent = e.message; else flash(e.message, true); loadNat(); return false; }
+  loadNat(); loadPending(); return true;
+}
+$('#natAdd').onclick = () => openNat(null);
+$('#natForm').out_iface.addEventListener('change', natSnatIps);
+$('#natForm').mode.addEventListener('change', natSnatIps);
+$('#natForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target;
+  const data = {name: f.name.value.trim(), source: f.source.value.trim(), out_iface: f.out_iface.value, mode: f.mode.value,
+    snat_ip: f.mode.value === 'snat' ? f.snat_ip.value : '', comment: f.comment.value.trim(), enabled: f.enabled.checked};
+  if (await saveNat(natEditing && natEditing.id, data)) $('#natDlg').close();
+});
+
 async function loadNetwork() {
+  loadNat();
+  loadBip();
+  loadDns();
+  loadDhcp();
   try { SDN = await api('GET', '/api/sdn'); renderNetwork(); } catch (e) { $('#sdnMsg').textContent = e.message; }
   if (SDN && SDN.job && SDN.job.state === 'pending' && view === 'network') setTimeout(loadNetwork, 1000);  // apply / install running
 }
@@ -8779,7 +12605,7 @@ for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.c
 
 // ---- backups (Settings)
 let BK = null, bkName = null;
-const BK_TYPES = {manual: 'manual', daily: 'daily', 'pre-restore': 'before restore', upload: 'uploaded'};
+const BK_TYPES = {manual: 'manual', daily: 'daily', 'pre-restore': 'before restore', 'pre-change': 'before a change', upload: 'uploaded'};
 async function loadBackups() {
   try { BK = await api('GET', '/api/backups'); renderBackups(); } catch (e) { $('#bkErr').textContent = e.message; }
 }
@@ -8860,12 +12686,13 @@ $('#bkForm').addEventListener('submit', async e => {
     $('#bkMsg').replaceChildren('Restored. To undo, restore "' + r.safety + '".',
       ...(r.certs.length ? [' ', 'Certificates restored: ' + r.certs.join(', ') + '.'] : []), ...r.warnings.flatMap(w => [' · ', w]));
     loadBackups(); load().catch(() => {});
+    loadPending();
     if (r.firewall_pending) location.hash = '#security';
   } catch (err) { $('#bkDErr').textContent = err.message; }
 });
 
 // ---- security: firewall (edits go to a draft; Apply activates it with a 60 s keep/revert window)
-let FW = null, FWD = null, fwEditing = null, fwTick = null;
+let FW = null, FWD = null, fwEditing = null;
 async function loadFirewall(force) {
   try {
     const r = await api('GET', '/api/firewall');
@@ -8906,11 +12733,6 @@ function renderFirewall() {
     el('td', {class: 'muted', textContent: r.pos}), el('td', {textContent: r.action + (r.macro ? ' (' + r.macro + ')' : '')}),
     el('td', {textContent: r.proto || '—'}), el('td', {class: 'mono', textContent: r.dport || '—'}),
     el('td', {class: 'mono', textContent: r.source || 'anyone'}), el('td', {textContent: r.comment || ''}))));
-  const pb = $('#fwPending'); pb.hidden = !FW.pending;
-  if (FW.pending && !fwTick) {
-    let left = FW.pending; $('#fwLeft').textContent = left;
-    fwTick = setInterval(() => { left--; $('#fwLeft').textContent = Math.max(0, left); if (left <= 0) { clearInterval(fwTick); fwTick = null; loadFirewall(true); } }, 1000);
-  }
 }
 for (const [id, key, prop] of [['#fwBackend', 'backend', 'value'], ['#fwPolicy', 'policy', 'value'], ['#fwEnabled', 'enabled', 'checked'], ['#fwPing', 'allow_ping', 'checked']])
   $(id).addEventListener('change', e => { FWD[key] = e.target[prop]; renderFirewall(); });
@@ -8942,14 +12764,13 @@ $('#fwTemplate').onchange = async e => {
 };
 $('#fwApply').onclick = async () => {
   $('#fwErr').textContent = '';
-  if (!await ask('Apply the firewall changes?', 'They take effect now. Confirm within 60 s that you can still reach this page, or the previous firewall comes back.', 'Apply')) return;
+  let pv = null;
+  try { pv = await api('PUT', '/api/firewall?dry_run=1', FWD); } catch (e) { $('#fwErr').textContent = e.message; return; }
+  if (!await ask('Apply the firewall changes?', 'They take effect now. Confirm within 60 s that you can still reach this page, or the previous firewall comes back.', 'Apply', false, previewBox(pv))) return;
   try { FW = Object.assign(await api('PUT', '/api/firewall', FWD), {}); FWD = JSON.parse(JSON.stringify(FW.settings)); renderFirewall(); }
   catch (e) { $('#fwErr').textContent = e.message; }
+  loadPending();
 };
-$('#fwKeep').onclick = async () => { await api('POST', '/api/firewall/confirm', {}).catch(e => $('#fwErr').textContent = e.message);
-  clearInterval(fwTick); fwTick = null; loadFirewall(true); };
-$('#fwRevert').onclick = async () => { await api('POST', '/api/firewall/revert', {}).catch(e => $('#fwErr').textContent = e.message);
-  clearInterval(fwTick); fwTick = null; loadFirewall(true); };
 
 // ---- security: fail2ban
 let F2B = null;

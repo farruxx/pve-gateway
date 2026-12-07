@@ -242,11 +242,24 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `forward-drop` | sets the FORWARD policy to DROP |
 | `pvefw-first` | moves pve-firewall's jump above ours (warning) |
 | `foreign-dnat` | puts another DNAT rule above our hook (warning) |
+| `dhcp-port-busy` | another DHCP server listens on UDP 67 on all interfaces (native DHCP refuses to start) |
+| `rogue-dhcp` | a second DHCP server answers on `vmbr1` (shown by Check for other DHCP servers) |
+| `ip-conflict` | another device answers ARP for `10.10.20.254` on `vmbr1` (adding that address is refused) |
+| `net-drift` | a network reload drops the bridge addresses pve-gateway added (the watchdog adds them back) |
+| `no-ifupdown2` | classic ifupdown instead of ifupdown2 (bridge addresses are not written to interfaces.d) |
+| `dns-port-busy` | another DNS server (named) listens on port 53 on all addresses (the DNS server refuses to start) |
+| `nat-foreign-overlap` | adds an SDN-style SNAT for `10.20.30.0/24` out of `vmbr0` (warning next to a NAT rule for that network) |
 | `traffic` | sends a burst of hits to the counters |
 | `nginx-stopped` | stops nginx, so domain tests fail |
 | `nginx-test-fails` | makes the next `nginx -t` fail, showing the rollback |
 | `cert-expiring` | makes every certificate expire in 5 days |
 | `nginx-outdated` | an nginx security update is waiting in apt (Debug warns) |
+| `wg-up-fails` | the next WireGuard start fails like the 2026-12-02 incident (`RTNETLINK answers: File exists`, exit 2); shows the rollback |
+| `wg-no-module` | the wireguard kernel module is missing |
+| `wg-strip-fails` | `wg-quick strip` fails; peer changes are not applied blindly |
+| `wg-port-busy` | another program (openvpn) listens on UDP 51821 |
+| `wg-unmanaged` | a hand-made `wg1` that pve-gateway must not touch |
+| `wg-down` | WireGuard interfaces disappear while systemd says active (auto-recovery) |
 | `no-stream-module` | nginx without its stream module, so PROXY protocol port rules can't be saved (Install button in the rule dialog) |
 | `no-dnsmasq` | dnsmasq is missing, so SDN DHCP can't work (Install button on the Network tab) |
 | `no-sdn` | an old Proxmox VE (7.4) without the SDN API |
@@ -281,6 +294,63 @@ The **VPN** tab sets up WireGuard on the host:
 - **Peer details:** optional pre-shared keys, and live status per peer: online, last handshake, endpoint and traffic.
 
 Peer changes are applied with `wg syncconf`, so connected clients stay connected. There are no free-form `PostUp` lines. NAT for VPN clients (*NAT to guest networks*) and forwarding are pve-gateway iptables rules, and the WireGuard port opens automatically in pve-gateway's firewall. Private keys stay in `/etc/pve-gateway/wireguard/` and `/etc/wireguard/` (mode 0600); they never appear in `config.json`, the API or the debug report.
+
+**How tunnels are run.** systemd (`wg-quick@<name>`) is the only owner of a tunnel's interface: pve-gateway starts, restarts and stops it through `systemctl` and never starts a running tunnel twice. A change only touches the tunnel it is about. Changes to other tunnels, DHCP, NAT, nginx or the firewall leave running tunnels alone. Peer, key and port changes are synced in place and the routes for a site's networks are updated; only an address change restarts the tunnel.
+
+- **Before saving**, these are refused with an explanation:
+  - an interface or `/etc/wireguard/<name>.conf` that pve-gateway doesn't manage (managed files start with `# pve-gateway managed tunnel <id>`);
+  - a UDP port that another program uses;
+  - a site network that overlaps the tunnel, another peer, a host network or an existing route (which would make `wg-quick` fail with `RTNETLINK answers: File exists`);
+  - IPv6 networks when IPv6 is off;
+  - a subnet change that would leave peers outside it.
+- **If applying fails**, the previous `/etc/wireguard/<name>.conf` is restored (a copy stays in `<name>.conf.prev`) and the tunnel is brought back to how it was. Other tunnels are still applied. Keys of deleted tunnels and peers are removed only after everything worked, and a deleted tunnel's config is kept as `<name>.conf.removed`.
+- **Health** (on each tunnel card and in Debug): the config file, the interface and its administrative state, the listen port, the routes, the systemd unit, the last apply with its error and rollback, and handshakes (information only).
+- **Auto-recovery** (optional, off by default) brings back an interface that disappeared. It waits 1, 5, 15 and 60 minutes between tries, makes at most 6 tries a day, and then sends an alert. Offline peers never cause a restart.
+- **Logging.** The log records who changed what and why, a summary of the change without keys, the exit codes, and the rollback result. Keys never appear in the log, even with verbose logging.
+
+## Outbound NAT
+
+The **Network** tab lets guests on a private network reach the internet with this host's address, without a router VM. A rule has:
+- a **source network** (the guests, e.g. `10.10.10.0/24`);
+- the **outgoing interface** (usually the WAN bridge, e.g. `vmbr0`);
+- **Masquerade** (the interface's current address, fine for DHCP uplinks) or **SNAT** to a fixed address of that interface.
+
+The rule goes into pve-gateway's own chain (`PVEGW_POST`): `-s NET -o IF ! -d NET -m conntrack ! --ctstate DNAT -j MASQUERADE|SNAT`. Traffic inside the network and replies to forwarded ports are left alone. With *forward_accept* on, `PVEGW_FWD` also accepts the guests' outgoing traffic and its replies. The rules come back after a reboot together with the service.
+
+- **Checks:** the interface must exist; the SNAT address must be on it; the source may not contain the host's own address on that interface or be `0.0.0.0/0`; it may not overlap another NAT rule on the same interface or a WireGuard tunnel that already masquerades.
+- **Other tools' NAT:** source NAT rules in `POSTROUTING` that pve-gateway doesn't own (Proxmox SDN's *SNAT* option, a `post-up ... MASQUERADE` line in `/etc/network/interfaces`) that match the same traffic are shown as warnings on the Network tab and in Debug. They are never changed; pve-gateway's rule runs first.
+- **Keep or revert:** a change on the WAN interface must be confirmed within 60 s (see below).
+- **Preview:** saving shows the generated iptables lines first.
+
+## Bridge addresses
+
+The **Network** tab can add extra IPv4 addresses to existing bridges - a second guest network on `vmbr1`, another public IP on `vmbr0`. pve-gateway adds or removes only that one address (`ip addr add|del`) and sends a gratuitous ARP, so neighbours learn it at once. Networking is never restarted, and `/etc/network/interfaces` is never edited.
+
+- **After a reboot:** the addresses are written to `/etc/network/interfaces.d/pve-gateway` as `iface vmbrN` stanzas, which ifupdown2 merges with the main file (the main file must contain `source /etc/network/interfaces.d/*`, as Proxmox's does). pve-gateway also adds missing addresses when it starts and every few minutes, for example after `ifreload -a` or Proxmox's *Apply Configuration*. Debug shows whether `ifquery` lists each address.
+- **Checks:** the address is valid and not the network or broadcast address; it isn't on the host yet; its network doesn't overlap another interface's; and no other device answers ARP for it (tick *Add even if another device answers* only if that device is gone).
+- **Keep or revert:** removing, disabling or changing an address, or adding one on the WAN bridge, takes a safety backup and must be confirmed within 60 s.
+- **Protected:** the address you opened the UI through, a native DHCP gateway and an outbound NAT SNAT address can't be removed. Addresses pve-gateway didn't add are never touched.
+
+## Native DHCP
+
+The **Network** tab can run DHCP for guests on an ordinary Linux bridge (`vmbr1`, ...), without SDN. pve-gateway runs one dnsmasq per bridge as `pvegw-dhcp@<bridge>`: DHCP only (`port=0`, no DNS), bound to that bridge, with its config in `/etc/pve-gateway/dhcp/<bridge>.conf` and its leases in `/var/lib/pve-gateway/dhcp/<bridge>.leases`. It doesn't touch Proxmox SDN's `dnsmasq@<zone>` instances or `dnsmasq.service`. dnsmasq itself comes from apt (**Install dnsmasq** on the tab turns its default service off).
+
+- **Settings per bridge:** the range, excluded addresses, the gateway (default: the bridge's address), DNS servers (default: the host's), lease time, a domain, and *only guests with a reservation get an address*.
+- **Checks before starting:** the bridge has an IPv4 address; the range is inside its subnet and leaves out the network, broadcast, gateway and bridge addresses; nothing else on this host listens on UDP 67; the bridge is not the WAN interface (unless you allow it) and not an SDN VNet with DHCP. The generated config is checked with `dnsmasq --test` first.
+- **Reservations:** a MAC always gets the same IP (and hostname). Pick the guest's network device and the MAC is filled in. The guest's own hostname is never changed, and one VM with several NICs gets one reservation per MAC. Changing only reservations reloads dnsmasq (no restart).
+- **Leases:** the table shows reservations, current leases and leases that expired in the last 30 days, with the VM / CT each MAC belongs to. Search by IP, MAC, hostname or VM. **Reserve** turns a lease into a reservation; **Release** frees a lease on the server (the device keeps the address until it renews - use it for devices that are gone).
+- **Other DHCP servers:** a router VM or the provider's box on the same network would hand out addresses too. **Check for other DHCP servers** sends one DHCP request on the bridge (only when you click it) and lists every server that answers.
+- **Import / export:** **Import…** reads reservations from another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config export) or dnsmasq (lease file, `dhcp-host=` lines). The preview marks every row *add*, *update*, *unchanged*, *conflict* or *skip* and says why (bad IP or MAC, outside the subnet, the gateway or bridge address, a duplicate in the file, an IP reserved for another MAC, an expired entry, a dynamic lease). Options: only active entries, keep existing reservations, turn leases into reservations. Only the rows you select are imported, after a safety backup; importing the same file again changes nothing. XML is read by pve-gateway's own small parser, which refuses DOCTYPE, entities and processing instructions, so a file can't make it load anything. **Export…** downloads the reservations (optionally with leases) as CSV, JSON or `dhcp-host=` lines.
+- The host firewall lets DHCP requests in on these bridges. Debug shows each instance's health, config, leases and journal.
+
+## DNS server
+
+The **Network** tab can run a caching DNS server for guests: one more dnsmasq, `pvegw-dns.service`, listening only on the addresses of the bridges you choose (port 53). It is separate from the DHCP instances, which keep DNS off, so turning DNS on or off never touches DHCP. In the native DHCP dialog, *use this host's DNS server* hands it out to clients.
+
+- **Settings:** upstream servers (default: the host's own), cache size, a local domain, conditional forwarding (`corp.example = 10.0.0.53`, also reverse zones such as `10.in-addr.arpa`), local records (`nas.lan 10.10.10.5`) and the hostnames of native DHCP reservations (as `web` and `web.<domain>`; dnsmasq reloads them without a restart).
+- **Redirect:** per bridge, guests that ask another DNS server (8.8.8.8, the provider's) get the answer from this one (`gw:dns` DNAT rules in `PVEGW_PRE`).
+- **Checks:** the WAN bridge is refused unless you allow it (an open resolver is abused for attacks); a server can't forward to itself; nothing else may listen on port 53 on all addresses or on ours (systemd-resolved's stub on 127.0.0.53 is fine). `dnsmasq --test` runs before anything is applied. The host firewall lets DNS in on these bridges.
+- **Test:** look up any name on the tab. Debug runs a real query as a health check and shows the config, the names and the journal; *Log every query* helps with troubleshooting.
 
 ## Network: DHCP, IPAM and DNS (Proxmox SDN)
 
@@ -342,6 +412,21 @@ The UI runs as root, can change the host's firewall and nginx, and logs in with 
 - **Exposure check:** the Debug tab warns about risky services (rpcbind, databases, Redis, Docker API, VNC, …) listening on all interfaces, and about enterprise repositories enabled without a subscription.
 - **Hostname check:** the UI only answers to IP addresses, this host's own names, and hostnames you add (Settings, or `pve-gateway ui-host pve.example.com`). This blocks DNS-rebinding attacks.
 
+## How changes are applied
+
+Every change goes through the same steps, so a failed change leaves the host as it was:
+1. **Check:** the input is validated (overlaps, ports in use, lock-out).
+2. **Safety backup:** before firewall and VPN changes and before a restore, the current configuration is copied to Settings → Backups (`pre-change`: the last 20, `pre-restore`: the last 10).
+3. **Test:** the generated iptables rules are checked with `iptables-restore --test` before anything is applied. nginx is checked with `nginx -t` when its file is written.
+4. **Apply:** only the parts the change touches (iptables, nginx, WireGuard, firewall, fail2ban).
+5. **Verify**, then **save** `config.json` (written atomically).
+
+If a step fails, the parts already applied go back to the previous configuration and the error says what failed. If going back fails too, the error says that as well, and the Debug log has the details.
+
+**Keep or revert:** firewall changes, outbound NAT changes on the WAN interface and bridge address changes are temporary for 60 seconds. A banner on every tab shows the countdown with **Keep** and **Revert now**. The timer runs on the server, so a closed browser or a lost connection still brings back the previous state. Until you keep the change, `config.json` holds the previous value, so a restart brings it back too.
+
+**Preview:** the firewall's Apply dialog and the NAT dialog list what will change. In the API, add `?dry_run=1` to a change (`/api/rules`, `/api/nat`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`) to get the differences (secrets hidden), the parts it would apply, the test results and the generated files. Nothing is changed.
+
 ## Config: `/etc/pve-gateway/config.json`
 
 Rules are stored here too. Restart the service after editing it by hand.
@@ -388,10 +473,11 @@ Copies are kept on the host in `/etc/pve-gateway/backups` (folder 0700, files 06
 - manual backups;
 - a **daily automatic backup** (the last 7);
 - a **safety copy taken before every restore**, so a restore can always be undone.
+- a **safety copy taken before every firewall and VPN change** (the last 20).
 
 Download a copy to keep it somewhere else. That's also how you move pve-gateway to a new host: install it there, upload the file, restore.
 
-**Restore** shows what the backup contains and lets you pick parts: port rules, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
+**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, bridge addresses, native DHCP, DNS server, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
 - **Never restored:** host-specific settings (listen port, the UI's TLS certificate, file paths).
 - **Firewall:** a restored, enabled firewall must be confirmed within 60 s, like any firewall change.
 - **Lock-out guard:** web UI access settings that would lock you out are refused.

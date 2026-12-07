@@ -4,6 +4,113 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.22.0 - 2026-12-07
+- DNS server for guests on the Network tab: a caching dnsmasq (`pvegw-dns.service`) on the addresses of the bridges
+  you choose, separate from the DHCP instances (they keep `port=0`). Upstream servers (default: the host's),
+  cache size, conditional forwarding (`domain = server`, reverse zones too), local records, a local domain, and the
+  hostnames of native DHCP reservations (reloaded without a restart when reservations change).
+- DNS redirect per bridge: guests' DNS to other servers is answered by this one (`gw:dns` DNAT in `PVEGW_PRE`).
+- Checks: refuses the WAN bridge (open resolver) unless allowed, a loop to itself, and other programs on port 53
+  (all addresses, or ours); `dnsmasq --test` before applying. The host firewall lets DNS in on these bridges.
+- A lookup test on the tab and a health check (a real query) in Debug, plus the config, names and journal.
+- Native DHCP dialog: "use this host's DNS server" fills in the bridge's address.
+- Backup part "DNS server"; `install.sh uninstall` removes the unit; new mock scenario `dns-port-busy`.
+
+## 1.21.0 - 2026-12-07
+- Bridge addresses on the Network tab: extra IPv4 addresses on existing bridges (a second guest network on vmbr1,
+  another public IP on vmbr0). Only that one address is added or removed (`ip addr add|del`), followed by a
+  gratuitous ARP; networking is never restarted and `/etc/network/interfaces` is never edited.
+- Kept across reboots in `/etc/network/interfaces.d/pve-gateway` (an `iface vmbrN` stanza that ifupdown2 merges with
+  the main file); pve-gateway also re-adds missing addresses at start and every few minutes (after `ifreload -a`).
+- Checks before adding: the address is valid and not the network / broadcast address, not on the host already, its
+  network doesn't overlap another interface's, and no other device answers ARP for it (duplicate address detection).
+- Removing, disabling or changing an address, or adding one on the WAN bridge, must be confirmed within 60 s (with a
+  safety backup). The address you opened the UI through, a DHCP gateway and an SNAT address can't be removed.
+- Health checks (active, listed by `ifquery`) and the raw file / `ifquery` output in Debug; backup part
+  "Bridge addresses"; new mock scenarios `ip-conflict`, `net-drift`, `no-ifupdown2`.
+
+## 1.20.0 - 2026-12-07
+- Native DHCP: import reservations from another DHCP server - CSV (any column order, `,` `;` or tab), JSON, XML
+  (generic, and Kerio Control's `<variable name=...>` format) and dnsmasq lease files / `dhcp-host=` lines.
+- Every import is previewed first: each row is marked add, update, unchanged, conflict or skip with the reason
+  (bad IP / MAC, outside the subnet, network / broadcast / gateway / bridge address, duplicate IP or MAC in the file,
+  IP reserved for another MAC, expired / released entry, dynamic lease). MACs are matched to the guests' NICs.
+- Options: only active entries, keep existing reservations, turn leases into reservations. Only the selected rows are
+  imported, after a safety backup (`pre-import`); importing the same file again changes nothing.
+- XML from untrusted files is read by a small parser of pve-gateway's own: DOCTYPE, entity declarations and processing
+  instructions are refused, nothing external is ever loaded or expanded (and expat is not needed).
+- Export reservations (optionally with leases) as CSV, JSON or dnsmasq `dhcp-host=` lines.
+- Sample import files in `dev/samples/` (dev only).
+
+## 1.19.0 - 2026-12-07
+- Native DHCP on the Network tab: DHCP for guests on an ordinary Linux bridge, without SDN. pve-gateway runs one
+  dnsmasq per bridge (`pvegw-dhcp@<bridge>`, DHCP only, `port=0`), separate from Proxmox SDN's `dnsmasq@<zone>`.
+  Range, exclusions, gateway, DNS servers, lease time, domain, and "only guests with a reservation".
+- Reservations (MAC -> IP, hostname), leases with the guest each MAC belongs to (VM/CT, NIC), expired leases kept
+  for 30 days, search by IP, MAC, hostname or VM, Reserve from a lease, Release a lease. Changing only reservations
+  reloads dnsmasq (SIGHUP) instead of restarting it.
+- Checks before starting: the bridge has IPv4, the range is inside its subnet and leaves out the network, broadcast,
+  gateway and bridge addresses, reservations are unique, no other DHCP server on UDP 67 of this host, not the WAN
+  interface (unless allowed), not an SDN VNet with DHCP; `dnsmasq --test` before anything is applied.
+- "Check for other DHCP servers" sends one DHCPDISCOVER on the bridge (only when you click it) and lists who answers.
+- The host firewall lets DHCP in on these bridges. Health checks and raw config, leases and journal in Debug.
+- Backups: new restorable part "Native DHCP (settings and reservations)".
+- New mock scenarios `dhcp-port-busy` and `rogue-dhcp`.
+
+## 1.18.0 - 2026-12-07
+- Outbound NAT on the Network tab: guests on a private network reach the internet with the host's address
+  (masquerade, or SNAT to a fixed address of the outgoing interface), without a router VM. The rules live in
+  pve-gateway's own chains (`PVEGW_POST`, `PVEGW_FWD`), leave traffic inside the network and replies to forwarded
+  ports alone (`! --ctstate DNAT`), and come back after a reboot with the service.
+- Checks before saving: the interface exists, the SNAT address is on it, the source doesn't contain the host's own
+  address there (and isn't `0.0.0.0/0`), no overlap with other NAT rules or a masquerading WireGuard tunnel.
+- Other tools' source NAT for the same traffic (Proxmox SDN SNAT, `post-up ... MASQUERADE`) is shown as a warning on
+  the Network tab and in Debug, and never changed.
+- A NAT change on the WAN interface must be confirmed within 60 s, like a firewall change. Saving shows a preview of
+  the generated rules first. Health checks per rule in Debug; new connection counters per rule.
+- Backups: new restorable part "Outbound NAT".
+- A part that waits for confirmation and is changed again keeps waiting: confirming keeps the newest state, the
+  timer goes back to the last confirmed one.
+- New mock scenario `nat-foreign-overlap`.
+
+## 1.17.0 - 2026-12-07
+- Changes are now transactional. Every change to rules, domains, the firewall, fail2ban, settings, WireGuard and every
+  restore goes through the same steps: check, safety backup (firewall, VPN, restore), test, apply only the parts it
+  touches, verify, save. If a step fails, the parts already applied go back to the previous config, and the error
+  also says when going back failed.
+- The generated iptables rules are tested with `iptables-restore --test` before anything is applied.
+- Keep-or-revert works for any risky change now (today: the firewall). The banner with the countdown shows on every
+  tab, the timer runs on the server, and `config.json` keeps the previous value until you click Keep, so a restart
+  or another change saved meanwhile can no longer persist an unconfirmed firewall.
+- Safety backups before firewall and VPN changes (`pre-change`, the last 20 are kept).
+- Preview: the firewall's Apply dialog lists what changes. The API answers `?dry_run=1` on these changes with the
+  differences (secrets hidden), the parts it would apply, test results and generated files, and changes nothing.
+- The log shows what changed (with `-v`: field by field, secrets hidden).
+- Fixed: changing the web UI's allowed IPs now updates the firewall's safety rule for the UI port.
+- Config, backup and nginx files are written with one atomic helper (fsync + rename).
+
+## 1.16.0 - 2026-12-07
+- WireGuard: fixes for the tunnel lifecycle (the 2026-12-02 incident: `wg-quick up wg0` exit 2 / RTNETLINK, wg0 gone,
+  wg1 not started). Root causes found in the code:
+  - restarting pve-gateway (for example after an update) while a tunnel was up dropped that tunnel from the config,
+    because its own interface counted as a conflicting host network;
+  - one failing tunnel stopped every tunnel after it from starting;
+  - `wg-quick strip` errors were fed to `wg syncconf`;
+  - `wg-quick up` ran next to systemd's `wg-quick@` units (boot race, "already exists");
+  - keys were deleted before the apply, so a rollback had none.
+- Tunnels are now run only through `systemctl` (`wg-quick@<name>`) and are never started twice. Each tunnel is applied
+  on its own and only when it changed. Peer changes are synced in place with their routes; only an address change
+  restarts. A failed apply restores the previous config (`<name>.conf.prev`) and state.
+- Checks before saving: interfaces and conf files that pve-gateway doesn't manage (new marker line), busy UDP ports,
+  AllowedIPs overlaps (other peers, tunnels, host networks, existing routes), IPv6 when it is off, peers left outside
+  a changed subnet.
+- Health per tunnel (VPN tab and Debug): config file, interface and administrative state, listen port, routes, systemd
+  unit, last apply with error and rollback, handshakes. Optional auto-recovery with backoff (1/5/15/60 min, 6 tries a
+  day, then an alert); offline peers never trigger it.
+- Logs say who changed what and why, with a summary without keys and the rollback result. Private keys no longer reach
+  the verbose log (`wg pubkey` input was logged before).
+- Mock scenarios: `wg-up-fails`, `wg-no-module`, `wg-strip-fails`, `wg-port-busy`, `wg-unmanaged`, `wg-down`.
+
 ## 1.15.0 - 2026-11-19
 - nginx hardening for the domains, in Settings > Domains (nginx): the nginx version is hidden (`server_tokens off`)
   and TLS session tickets are off (`ssl_session_tickets off`, CVE-2026-97629). Both are new defaults and can be

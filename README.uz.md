@@ -242,11 +242,24 @@ Xostni ataylab buzish uchun ssenariyni ishga tushiring. Ular Diagnostika boʻlim
 | `forward-drop` | FORWARD siyosatini DROP ga oʻrnatadi |
 | `pvefw-first` | pve-firewall jump qoidasini biznikidan yuqoriga koʻchiradi (ogohlantirish) |
 | `foreign-dnat` | bizning hook dan yuqoriga boshqa DNAT qoidasini qoʻyadi (ogohlantirish) |
+| `dhcp-port-busy` | boshqa DHCP server barcha interfeyslarda UDP 67 ni tinglaydi (oʻz DHCP serveri ishga tushmaydi) |
+| `rogue-dhcp` | `vmbr1` da ikkinchi DHCP server javob beradi («Boshqa DHCP serverlarni tekshirish»da koʻrinadi) |
+| `ip-conflict` | `vmbr1` da boshqa qurilma `10.10.20.254` ga ARP orqali javob beradi (bu manzilni qoʻshish rad etiladi) |
+| `net-drift` | tarmoqni qayta yuklash pve-gateway koʻpriklarga qoʻshgan manzillarni olib tashlaydi (watchdog ularni qaytaradi) |
+| `no-ifupdown2` | ifupdown2 oʻrniga klassik ifupdown (koʻprik manzillari interfaces.d ga yozilmaydi) |
+| `dns-port-busy` | boshqa DNS server (named) barcha manzillarda 53-portni tinglaydi (DNS server ishga tushmaydi) |
+| `nat-foreign-overlap` | `vmbr0` orqali `10.20.30.0/24` uchun SDN uslubidagi SNAT qoʻshadi (shu tarmoq uchun NAT qoidasi yonida ogohlantirish) |
 | `traffic` | hisoblagichlarga bir toʻda murojaat yuboradi |
 | `nginx-stopped` | nginx ni toʻxtatadi, shuning uchun domen testlari xato beradi |
 | `nginx-test-fails` | navbatdagi `nginx -t` ni xato bilan yakunlaydi va orqaga qaytarishni koʻrsatadi |
 | `cert-expiring` | barcha sertifikatlar muddatini 5 kunda tugaydigan qiladi |
 | `nginx-outdated` | apt da nginx xavfsizlik yangilanishi kutmoqda (Debug ogohlantiradi) |
+| `wg-up-fails` | WireGuard ning keyingi ishga tushishi 2026-12-02 hodisasidagidek muvaffaqiyatsiz boʻladi (`RTNETLINK answers: File exists`, kod 2); orqaga qaytarishni koʻrsatadi |
+| `wg-no-module` | wireguard yadro moduli yoʻq |
+| `wg-strip-fails` | `wg-quick strip` xato bilan tugaydi; tugun oʻzgarishlari koʻr-koʻrona qoʻllanmaydi |
+| `wg-port-busy` | boshqa dastur (openvpn) UDP 51821 ni tinglaydi |
+| `wg-unmanaged` | qoʻlda yaratilgan `wg1`, unga pve-gateway tegmasligi kerak |
+| `wg-down` | systemd faol deb hisoblayotganda WireGuard interfeyslari yoʻqoladi (avtotiklash) |
 | `no-stream-module` | nginx da stream moduli yoʻq, shuning uchun PROXY protocol port qoidalari saqlanmaydi (qoida oynasida Oʻrnatish tugmasi) |
 | `no-dnsmasq` | dnsmasq yoʻq, shuning uchun SDN DHCP ishlay olmaydi (Tarmoq boʻlimida Oʻrnatish tugmasi) |
 | `no-sdn` | SDN API siz eski Proxmox VE (7.4) |
@@ -281,6 +294,63 @@ CLI: `pve-gateway monitors` barcha tekshiruvlarni bir marta ishga tushiradi; `pv
 - **Tugun tafsilotlari:** ixtiyoriy pre-shared kalitlar va har bir tugun uchun jonli holat: onlayn, oxirgi handshake, endpoint va trafik.
 
 Tugunlardagi oʻzgarishlar `wg syncconf` bilan qoʻllanadi, shuning uchun ulangan mijozlar uzilmaydi. Erkin shakldagi `PostUp` qatorlari yoʻq. VPN mijozlari uchun NAT (*Mehmon tarmoqlariga NAT*) va yoʻnaltirish pve-gateway ning iptables qoidalari hisoblanadi, WireGuard porti esa pve-gateway fayrvolida avtomatik ochiladi. Maxfiy kalitlar `/etc/pve-gateway/wireguard/` va `/etc/wireguard/` da (rejim 0600) saqlanadi; ular hech qachon `config.json`, API yoki diagnostika hisobotida koʻrinmaydi.
+
+**Tunnellar qanday ishlaydi.** Tunnel interfeysining yagona egasi systemd (`wg-quick@<name>`): pve-gateway uni `systemctl` orqali ishga tushiradi, qayta ishga tushiradi va toʻxtatadi va ishlab turgan tunnelni hech qachon ikkinchi marta ishga tushirmaydi. Oʻzgarish faqat oʻzi tegishli tunnelga taʼsir qiladi. Boshqa tunnellar, DHCP, NAT, nginx yoki fayrvoldagi oʻzgarishlar ishlab turgan tunnellarga tegmaydi. Tugun, kalit va port oʻzgarishlari tunnel ishlab turganida sinxronlanadi, sayt tarmoqlariga marshrutlar yangilanadi; qayta ishga tushirish faqat manzil oʻzgarganda kerak.
+
+- **Saqlashdan oldin** quyidagilar izoh bilan rad etiladi:
+  - pve-gateway boshqarmaydigan interfeys yoki `/etc/wireguard/<name>.conf` (boshqariladigan fayllar `# pve-gateway managed tunnel <id>` bilan boshlanadi);
+  - boshqa dastur ishlatayotgan UDP port;
+  - tunnel, boshqa tugun, xost tarmogʻi yoki mavjud marshrut bilan kesishadigan sayt tarmogʻi (bunda `wg-quick` `RTNETLINK answers: File exists` bilan toʻxtaydi);
+  - IPv6 oʻchirilganda IPv6 tarmoqlar;
+  - tugunlarni undan tashqarida qoldiradigan quyi tarmoq oʻzgarishi.
+- **Qoʻllash muvaffaqiyatsiz boʻlsa**, oldingi `/etc/wireguard/<name>.conf` tiklanadi (nusxasi `<name>.conf.prev` da qoladi) va tunnel avvalgi holatiga qaytariladi. Boshqa tunnellar baribir qoʻllanadi. Oʻchirilgan tunnel va tugunlarning kalitlari faqat hammasi muvaffaqiyatli boʻlgandan keyin oʻchiriladi, oʻchirilgan tunnel konfiguratsiyasi esa `<name>.conf.removed` sifatida saqlanadi.
+- **Holat** (har bir tunnel kartasida va Debug da): konfiguratsiya fayli, interfeys va uning maʼmuriy holati, port, marshrutlar, systemd unit, xatosi va orqaga qaytarish natijasi bilan oxirgi qoʻllash, handshake lar (faqat maʼlumot uchun).
+- **Avtotiklash** (ixtiyoriy, standart holatda oʻchirilgan) yoʻqolgan interfeysni qayta ishga tushiradi. Urinishlar orasida 1, 5, 15 va 60 daqiqa kutadi, sutkasiga koʻpi bilan 6 marta urinadi, soʻng ogohlantirish yuboradi. Oflayn tugunlar hech qachon qayta ishga tushirishga sabab boʻlmaydi.
+- **Jurnal.** Jurnalga kim nimani va nima uchun oʻzgartirgani, kalitlarsiz oʻzgarishlar xulosasi, buyruqlarning chiqish kodlari va orqaga qaytarish natijasi yoziladi. Kalitlar batafsil jurnalda ham jurnalga tushmaydi.
+
+## Chiquvchi NAT
+
+**Tarmoq** yorligʻida xususiy tarmoqdagi mehmonlar alohida router VM’siz internetga shu xost manzili bilan chiqadi. Qoidada quyidagilar bor:
+- **manba tarmogʻi** (mehmonlar, masalan `10.10.10.0/24`);
+- **chiquvchi interfeys** (odatda WAN koʻprigi, masalan `vmbr0`);
+- **Masquerade** (interfeysning joriy manzili, DHCP orqali ulanishlar uchun mos) yoki shu interfeysning belgilangan manziliga **SNAT**.
+
+Qoida pve-gateway’ning oʻz zanjiriga (`PVEGW_POST`) yoziladi: `-s NET -o IF ! -d NET -m conntrack ! --ctstate DNAT -j MASQUERADE|SNAT`. Tarmoq ichidagi trafik va yoʻnaltirilgan portlarga javoblar oʻzgarmaydi. *forward_accept* yoqilgan boʻlsa, `PVEGW_FWD` mehmonlarning chiquvchi trafigini va unga javoblarni ham oʻtkazadi. Qayta yuklashdan keyin qoidalar xizmat bilan birga qaytadi.
+
+- **Tekshiruvlar:** interfeys mavjud boʻlishi kerak; SNAT manzili unda boʻlishi kerak; manba shu interfeysdagi xostning oʻz manzilini oʻz ichiga olmasligi yoki `0.0.0.0/0` boʻlmasligi kerak; u shu interfeysdagi boshqa NAT qoidasi yoki mijozlarini allaqachon maskalaydigan WireGuard tunneli bilan kesishmasligi kerak.
+- **Boshqa vositalarning NAT’i:** `POSTROUTING` dagi pve-gateway’ga tegishli boʻlmagan va shu trafikka mos keladigan source NAT qoidalari (Proxmox SDN’dagi *SNAT* opsiyasi, `/etc/network/interfaces` dagi `post-up ... MASQUERADE` qatori) Tarmoq yorligʻida va Debug’da ogohlantirish sifatida koʻrsatiladi. Ular hech qachon oʻzgartirilmaydi; pve-gateway qoidasi birinchi ishlaydi.
+- **Qoldirish yoki bekor qilish:** WAN interfeysidagi oʻzgarishni 60 soniya ichida tasdiqlash kerak (pastga qarang).
+- **Oldindan koʻrish:** saqlashdan oldin yaratilgan iptables qatorlari koʻrsatiladi.
+
+## Koʻprik manzillari
+
+**Tarmoq** yorligʻida mavjud koʻpriklarga qoʻshimcha IPv4 manzillar qoʻshish mumkin - `vmbr1` da ikkinchi mehmon tarmogʻi, `vmbr0` da yana bir ommaviy IP. pve-gateway faqat shu manzilni qoʻshadi yoki olib tashlaydi (`ip addr add|del`) va gratuitous ARP yuboradi, shunda qoʻshnilar uni darhol bilib oladi. Tarmoq hech qachon qayta ishga tushirilmaydi va `/etc/network/interfaces` hech qachon tahrirlanmaydi.
+
+- **Qayta yuklashdan keyin:** manzillar `/etc/network/interfaces.d/pve-gateway` ga `iface vmbrN` bloklari sifatida yoziladi, ifupdown2 ularni asosiy fayl bilan birlashtiradi (asosiy faylda Proxmox’dagi kabi `source /etc/network/interfaces.d/*` boʻlishi kerak). Bundan tashqari, pve-gateway yetishmayotgan manzillarni ishga tushganda va har bir necha daqiqada, masalan `ifreload -a` yoki Proxmox’ning *Apply Configuration*idan keyin qayta qoʻshadi. Debug har bir manzilni `ifquery` koʻrsatadimi yoki yoʻqligini koʻrsatadi.
+- **Tekshiruvlar:** manzil toʻgʻri va tarmoq yoki broadcast manzili emas; u hali xostda yoʻq; uning tarmogʻi boshqa interfeys tarmogʻi bilan kesishmaydi; boshqa hech bir qurilma unga ARP orqali javob bermaydi (*Boshqa qurilma javob bersa ham qoʻshish*ni faqat u qurilma endi yoʻq boʻlsa belgilang).
+- **Qoldirish yoki bekor qilish:** manzilni olib tashlash, oʻchirish yoki oʻzgartirish, shuningdek WAN koʻprigiga manzil qoʻshish himoya bekapini oladi va 60 soniya ichida tasdiqlanishi kerak.
+- **Himoya:** veb interfeys ochilgan manzil, oʻz DHCP serverining shlyuzi va chiquvchi NAT’ning SNAT manzilini olib tashlab boʻlmaydi. pve-gateway qoʻshmagan manzillarga hech qachon tegilmaydi.
+
+## Oʻz DHCP serveri
+
+**Tarmoq** yorligʻida SDN’siz oddiy Linux koʻprigidagi (`vmbr1`, ...) mehmonlarga DHCP tarqatish mumkin. pve-gateway har bir koʻprik uchun alohida dnsmasq’ni `pvegw-dhcp@<koʻprik>` sifatida ishga tushiradi: faqat DHCP (`port=0`, DNS’siz), shu koʻprikka bogʻlangan, konfiguratsiyasi `/etc/pve-gateway/dhcp/<koʻprik>.conf` da, ijaralari `/var/lib/pve-gateway/dhcp/<koʻprik>.leases` da. Proxmox SDN’ning `dnsmasq@<zona>` nusxalari va `dnsmasq.service` ga tegilmaydi. dnsmasq’ning oʻzi apt’dan oʻrnatiladi (yorliqdagi **dnsmasq ni oʻrnatish** tugmasi uning standart xizmatini oʻchiradi).
+
+- **Koʻprik sozlamalari:** diapazon, chiqarib tashlangan manzillar, shlyuz (standart: koʻprik manzili), DNS serverlar (standart: xostnikilar), ijara muddati, domen va *faqat rezervi bor mehmonlar manzil oladi*.
+- **Ishga tushirishdan oldingi tekshiruvlar:** koʻprikda IPv4 manzil bor; diapazon uning quyi tarmogʻida va tarmoq, broadcast, shlyuz hamda koʻprik manzillarini oʻz ichiga olmaydi; bu xostda boshqa hech kim UDP 67 ni tinglamaydi; koʻprik WAN interfeysi emas (agar ruxsat bermagan boʻlsangiz) va DHCP’li SDN VNet emas. Yaratilgan konfiguratsiya avval `dnsmasq --test` bilan tekshiriladi.
+- **Rezervlar:** MAC doim bir xil IP (va xost nomi) oladi. Mehmonning tarmoq qurilmasini tanlang, MAC oʻzi qoʻyiladi. Mehmon ichidagi xost nomi hech qachon oʻzgartirilmaydi, bir nechta tarmoq kartasi bor VM esa har bir MAC uchun alohida rezerv oladi. Faqat rezervlar oʻzgarsa, dnsmasq qayta yuklanadi (qayta ishga tushirilmaydi).
+- **Ijaralar:** jadvalda rezervlar, joriy ijaralar va oxirgi 30 kunda muddati oʻtgan ijaralar har bir MAC tegishli VM / CT bilan koʻrsatiladi. IP, MAC, xost nomi yoki VM boʻyicha qidirish mumkin. **Rezervlash** ijarani rezervga aylantiradi; **Boʻshatish** ijarani serverda boʻshatadi (qurilma ijarani yangilamaguncha manzildan foydalanadi - endi yoʻq qurilmalar uchun ishlating).
+- **Boshqa DHCP serverlar:** shu tarmoqdagi router VM yoki provayder qurilmasi ham manzil tarqatadi. **Boshqa DHCP serverlarni tekshirish** koʻprikka bitta DHCP soʻrovi yuboradi (faqat bosganingizda) va javob bergan barcha serverlarni koʻrsatadi.
+- **Import / eksport:** **Import…** boshqa DHCP serverdan rezervlarni oʻqiydi: CSV (IP va MAC ustunlari bilan), JSON, XML (Kerio Control konfiguratsiya eksporti ham) yoki dnsmasq (ijara fayli, `dhcp-host=` qatorlari). Oldindan koʻrish har bir qatorni *qoʻshish*, *almashtirish*, *oʻzgarishsiz*, *ziddiyat* yoki *oʻtkazib yuborish* deb belgilaydi va sababini aytadi (notoʻgʻri IP yoki MAC, quyi tarmoqdan tashqarida, shlyuz yoki koʻprik manzili, fayldagi takror, boshqa MAC uchun rezervlangan IP, muddati oʻtgan yozuv, dinamik ijara). Parametrlar: faqat faol yozuvlar, mavjud rezervlarni saqlash, ijaralarni rezervga aylantirish. Faqat tanlangan qatorlar himoya bekapidan keyin import qilinadi; shu faylni qayta import qilish hech narsani oʻzgartirmaydi. XML pve-gateway’ning oʻz kichik parseri bilan oʻqiladi, u DOCTYPE, entity va processing instruction’larni rad etadi, shuning uchun fayl uni hech narsa yuklashga majburlay olmaydi. **Eksport…** rezervlarni (xohlasangiz ijaralar bilan) CSV, JSON yoki `dhcp-host=` qatorlari sifatida yuklab beradi.
+- Xost fayrvoli bu koʻpriklarda DHCP soʻrovlarini oʻtkazadi. Debug har bir nusxaning holati, konfiguratsiyasi, ijaralari va jurnalini koʻrsatadi.
+
+## DNS server
+
+**Tarmoq** yorligʻida mehmonlar uchun keshlovchi DNS serverni ishga tushirish mumkin: yana bitta dnsmasq, `pvegw-dns.service`, u faqat tanlangan koʻpriklar manzillarida (53-port) tinglaydi. U DHCP nusxalaridan alohida (ularda DNS oʻchiq), shuning uchun DNS’ni yoqish yoki oʻchirish DHCP’ga hech qachon taʼsir qilmaydi. Oʻz DHCP serveri oynasidagi *shu xostning DNS serverini ishlatish* uni mijozlarga tarqatadi.
+
+- **Sozlamalar:** yuqori serverlar (standart: xostnikilar), kesh hajmi, mahalliy domen, shartli yoʻnaltirish (`corp.example = 10.0.0.53`, shuningdek `10.in-addr.arpa` kabi teskari zonalar), mahalliy yozuvlar (`nas.lan 10.10.10.5`) va oʻz DHCP serveri rezervlaridagi xost nomlari (`web` va `web.<domen>` sifatida; dnsmasq ularni qayta ishga tushmasdan qayta oʻqiydi).
+- **Yoʻnaltirish:** tanlangan koʻpriklarda boshqa DNS serverga (8.8.8.8, provayderniki) murojaat qilgan mehmonlar javobni shu serverdan oladi (`PVEGW_PRE` dagi `gw:dns` DNAT qoidalari).
+- **Tekshiruvlar:** WAN koʻprigi ruxsat bermasangiz rad etiladi (ochiq resolver hujumlar uchun ishlatiladi); server soʻrovlarni oʻziga yoʻnaltira olmaydi; boshqa hech kim 53-portni barcha manzillarda yoki bizning manzillarda tinglamasligi kerak (systemd-resolved’ning 127.0.0.53 dagi stub’i xalaqit bermaydi). Qoʻllashdan oldin `dnsmasq --test` bajariladi. Xost fayrvoli bu koʻpriklarda DNS’ni oʻtkazadi.
+- **Tekshirish:** yorliqda istalgan nomni tekshirish mumkin. Debug holat tekshiruvi sifatida haqiqiy soʻrov yuboradi va konfiguratsiya, nomlar hamda jurnalni koʻrsatadi; *Har bir soʻrovni jurnalga yozish* nosozliklarni aniqlashda yordam beradi.
 
 ## Tarmoq: DHCP, IPAM va DNS (Proxmox SDN)
 
@@ -342,6 +412,21 @@ UI root sifatida ishlaydi, xostning fayrvoli va nginx ni oʻzgartira oladi hamda
 - **Ochiqlik tekshiruvi:** Diagnostika boʻlimi barcha interfeyslarda tinglayotgan xavfli xizmatlar (rpcbind, maʼlumotlar bazalari, Redis, Docker API, VNC, …) va obunasiz yoqilgan enterprise repozitoriylari haqida ogohlantiradi.
 - **Xost nomi tekshiruvi:** UI faqat IP manzillarga, shu xostning oʻz nomlariga va siz qoʻshgan xost nomlariga (Sozlamalar yoki `pve-gateway ui-host pve.example.com`) javob beradi. Bu DNS-rebinding hujumlarini toʻsadi.
 
+## Oʻzgarishlar qanday qoʻllanadi
+
+Har bir oʻzgarish bir xil bosqichlardan oʻtadi, shuning uchun muvaffaqiyatsiz oʻzgarish xostni avvalgidek qoldiradi:
+1. **Tekshiruv:** kiritilgan maʼlumotlar tekshiriladi (kesishuvlar, band portlar, bloklanib qolishdan himoya).
+2. **Himoya bekapi:** fayrvol va VPN oʻzgarishlaridan hamda tiklashdan oldin joriy konfiguratsiya Sozlamalar → Bekaplar boʻlimiga nusxalanadi (`pre-change`: oxirgi 20 ta, `pre-restore`: oxirgi 10 ta).
+3. **Test:** yaratilgan iptables qoidalari qoʻllashdan oldin `iptables-restore --test` bilan tekshiriladi. nginx fayli yozilganda `nginx -t` bilan tekshiriladi.
+4. **Qoʻllash:** faqat oʻzgarish taʼsir qiladigan qismlar (iptables, nginx, WireGuard, fayrvol, fail2ban).
+5. **Natijani tekshirish**, soʻng `config.json` **saqlanadi** (atomar yoziladi).
+
+Agar bosqich muvaffaqiyatsiz boʻlsa, allaqachon qoʻllangan qismlar oldingi konfiguratsiyaga qaytariladi va xato nima ishlamaganini aytadi. Agar qaytarish ham muvaffaqiyatsiz boʻlsa, xato buni ham aytadi, tafsilotlar Debug jurnalida.
+
+**Qoldirish yoki bekor qilish:** fayrvol oʻzgarishlari, WAN interfeysidagi chiquvchi NAT oʻzgarishlari va koʻprik manzillari oʻzgarishlari 60 soniya vaqtinchalik boʻladi. Har bir yorliqdagi banner **Saqlab qolish** va **Hozir orqaga qaytarish** tugmalari bilan teskari sanoqni koʻrsatadi. Taymer serverda ishlaydi, shuning uchun brauzer yopilsa yoki aloqa uzilsa ham oldingi holat qaytadi. Oʻzgarish qoldirilmaguncha `config.json` oldingi qiymatni saqlaydi, shuning uchun qayta ishga tushirish ham uni qaytaradi.
+
+**Oldindan koʻrish:** fayrvolning «Qoʻllash» oynasi va NAT oynasi nima oʻzgarishini koʻrsatadi. API’da oʻzgarishga `?dry_run=1` qoʻshing (`/api/rules`, `/api/nat`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`): farqlar (maxfiy maʼlumotlar yashirilgan), qoʻllanadigan qismlar, test natijalari va yaratilgan fayllar qaytariladi. Hech narsa oʻzgarmaydi.
+
 ## Konfiguratsiya: `/etc/pve-gateway/config.json`
 
 Qoidalar ham shu yerda saqlanadi. Qoʻlda tahrirlagandan soʻng xizmatni qayta ishga tushiring.
@@ -387,10 +472,11 @@ Nusxalar xostda `/etc/pve-gateway/backups` da saqlanadi (papka 0700, fayllar 060
 - qoʻlda yaratilgan nusxalar;
 - **har kuni avtomatik nusxa** (oxirgi 7 tasi);
 - **har bir tiklashdan oldin olinadigan himoya nusxasi**, shuning uchun tiklashni har doim bekor qilish mumkin.
+- **har bir fayrvol va VPN oʻzgarishidan oldin olinadigan himoya nusxasi** (oxirgi 20 ta).
 
 Boshqa joyda saqlash uchun nusxani yuklab oling. pve-gateway ni yangi xostga koʻchirish ham shunday: u yerga oʻrnating, faylni yuklang va tiklang.
 
-**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
+**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, koʻprik manzillari, oʻz DHCP serveri, DNS server, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
 - **Hech qachon tiklanmaydi:** xostga bogʻliq sozlamalar (port, interfeysning TLS sertifikati, fayl yoʻllari).
 - **Fayrvol:** tiklangan va yoqilgan fayrvolni, har qanday fayrvol oʻzgarishi kabi, 60 s ichida tasdiqlash kerak.
 - **Kirishdan mahrum boʻlishdan himoya:** kirishni yopib qoʻyadigan veb interfeys sozlamalari rad etiladi.
