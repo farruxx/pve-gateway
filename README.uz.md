@@ -242,6 +242,8 @@ Xostni ataylab buzish uchun ssenariyni ishga tushiring. Ular Diagnostika boʻlim
 | `forward-drop` | FORWARD siyosatini DROP ga oʻrnatadi |
 | `pvefw-first` | pve-firewall jump qoidasini biznikidan yuqoriga koʻchiradi (ogohlantirish) |
 | `foreign-dnat` | bizning hook dan yuqoriga boshqa DNAT qoidasini qoʻyadi (ogohlantirish) |
+| `dhcp-port-busy` | boshqa DHCP server barcha interfeyslarda UDP 67 ni tinglaydi (oʻz DHCP serveri ishga tushmaydi) |
+| `rogue-dhcp` | `vmbr1` da ikkinchi DHCP server javob beradi («Boshqa DHCP serverlarni tekshirish»da koʻrinadi) |
 | `nat-foreign-overlap` | `vmbr0` orqali `10.20.30.0/24` uchun SDN uslubidagi SNAT qoʻshadi (shu tarmoq uchun NAT qoidasi yonida ogohlantirish) |
 | `traffic` | hisoblagichlarga bir toʻda murojaat yuboradi |
 | `nginx-stopped` | nginx ni toʻxtatadi, shuning uchun domen testlari xato beradi |
@@ -315,6 +317,17 @@ Qoida pve-gateway’ning oʻz zanjiriga (`PVEGW_POST`) yoziladi: `-s NET -o IF !
 - **Boshqa vositalarning NAT’i:** `POSTROUTING` dagi pve-gateway’ga tegishli boʻlmagan va shu trafikka mos keladigan source NAT qoidalari (Proxmox SDN’dagi *SNAT* opsiyasi, `/etc/network/interfaces` dagi `post-up ... MASQUERADE` qatori) Tarmoq yorligʻida va Debug’da ogohlantirish sifatida koʻrsatiladi. Ular hech qachon oʻzgartirilmaydi; pve-gateway qoidasi birinchi ishlaydi.
 - **Qoldirish yoki bekor qilish:** WAN interfeysidagi oʻzgarishni 60 soniya ichida tasdiqlash kerak (pastga qarang).
 - **Oldindan koʻrish:** saqlashdan oldin yaratilgan iptables qatorlari koʻrsatiladi.
+
+## Oʻz DHCP serveri
+
+**Tarmoq** yorligʻida SDN’siz oddiy Linux koʻprigidagi (`vmbr1`, ...) mehmonlarga DHCP tarqatish mumkin. pve-gateway har bir koʻprik uchun alohida dnsmasq’ni `pvegw-dhcp@<koʻprik>` sifatida ishga tushiradi: faqat DHCP (`port=0`, DNS’siz), shu koʻprikka bogʻlangan, konfiguratsiyasi `/etc/pve-gateway/dhcp/<koʻprik>.conf` da, ijaralari `/var/lib/pve-gateway/dhcp/<koʻprik>.leases` da. Proxmox SDN’ning `dnsmasq@<zona>` nusxalari va `dnsmasq.service` ga tegilmaydi. dnsmasq’ning oʻzi apt’dan oʻrnatiladi (yorliqdagi **dnsmasq ni oʻrnatish** tugmasi uning standart xizmatini oʻchiradi).
+
+- **Koʻprik sozlamalari:** diapazon, chiqarib tashlangan manzillar, shlyuz (standart: koʻprik manzili), DNS serverlar (standart: xostnikilar), ijara muddati, domen va *faqat rezervi bor mehmonlar manzil oladi*.
+- **Ishga tushirishdan oldingi tekshiruvlar:** koʻprikda IPv4 manzil bor; diapazon uning quyi tarmogʻida va tarmoq, broadcast, shlyuz hamda koʻprik manzillarini oʻz ichiga olmaydi; bu xostda boshqa hech kim UDP 67 ni tinglamaydi; koʻprik WAN interfeysi emas (agar ruxsat bermagan boʻlsangiz) va DHCP’li SDN VNet emas. Yaratilgan konfiguratsiya avval `dnsmasq --test` bilan tekshiriladi.
+- **Rezervlar:** MAC doim bir xil IP (va xost nomi) oladi. Mehmonning tarmoq qurilmasini tanlang, MAC oʻzi qoʻyiladi. Mehmon ichidagi xost nomi hech qachon oʻzgartirilmaydi, bir nechta tarmoq kartasi bor VM esa har bir MAC uchun alohida rezerv oladi. Faqat rezervlar oʻzgarsa, dnsmasq qayta yuklanadi (qayta ishga tushirilmaydi).
+- **Ijaralar:** jadvalda rezervlar, joriy ijaralar va oxirgi 30 kunda muddati oʻtgan ijaralar har bir MAC tegishli VM / CT bilan koʻrsatiladi. IP, MAC, xost nomi yoki VM boʻyicha qidirish mumkin. **Rezervlash** ijarani rezervga aylantiradi; **Boʻshatish** ijarani serverda boʻshatadi (qurilma ijarani yangilamaguncha manzildan foydalanadi - endi yoʻq qurilmalar uchun ishlating).
+- **Boshqa DHCP serverlar:** shu tarmoqdagi router VM yoki provayder qurilmasi ham manzil tarqatadi. **Boshqa DHCP serverlarni tekshirish** koʻprikka bitta DHCP soʻrovi yuboradi (faqat bosganingizda) va javob bergan barcha serverlarni koʻrsatadi.
+- Xost fayrvoli bu koʻpriklarda DHCP soʻrovlarini oʻtkazadi. Debug har bir nusxaning holati, konfiguratsiyasi, ijaralari va jurnalini koʻrsatadi.
 
 ## Tarmoq: DHCP, IPAM va DNS (Proxmox SDN)
 
@@ -440,7 +453,7 @@ Nusxalar xostda `/etc/pve-gateway/backups` da saqlanadi (papka 0700, fayllar 060
 
 Boshqa joyda saqlash uchun nusxani yuklab oling. pve-gateway ni yangi xostga koʻchirish ham shunday: u yerga oʻrnating, faylni yuklang va tiklang.
 
-**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
+**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, oʻz DHCP serveri, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
 - **Hech qachon tiklanmaydi:** xostga bogʻliq sozlamalar (port, interfeysning TLS sertifikati, fayl yoʻllari).
 - **Fayrvol:** tiklangan va yoqilgan fayrvolni, har qanday fayrvol oʻzgarishi kabi, 60 s ichida tasdiqlash kerak.
 - **Kirishdan mahrum boʻlishdan himoya:** kirishni yopib qoʻyadigan veb interfeys sozlamalari rad etiladi.
