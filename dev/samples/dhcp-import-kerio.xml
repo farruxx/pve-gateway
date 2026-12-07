@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<config>
+  <list name="DhcpReservations">
+    <listitem>
+      <variable name="Name">tv-livingroom</variable>
+      <variable name="Mac">02:aa:bb:cc:dd:10</variable>
+      <variable name="IpAddress">10.10.10.80</variable>
+      <variable name="Description">TV</variable>
+    </listitem>
+    <listitem>
+      <variable name="Name">nas</variable>
+      <variable name="Mac">02-AA-BB-CC-DD-11</variable>
+      <variable name="IpAddress">10.10.10.81</variable>
+    </listitem>
+  </list>
+</config>

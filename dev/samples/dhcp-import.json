@@ -1,0 +1,7 @@
+{"reservations": [
+  {"ip": "10.10.10.70", "mac": "02:aa:bb:cc:dd:01", "hostname": "camera-1", "description": "Gate camera"},
+  {"ip": "10.10.10.50", "mac": "bc:24:11:00:00:64", "hostname": "web"}
+ ],
+ "leases": [
+  {"ip": "10.10.10.120", "mac": "02:aa:bb:cc:dd:02", "hostname": "laptop", "state": "active"}
+ ]}

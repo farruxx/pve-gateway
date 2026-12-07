@@ -22,6 +22,7 @@ Usage:
 import argparse
 import base64
 import calendar
+import csv
 import getpass
 import hashlib
 import hmac
@@ -46,11 +47,12 @@ import traceback
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.19.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.20.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -5175,6 +5177,333 @@ def dhcp_checks(add, cfg):
             add(name + ": DNS", "warn", "no DNS server for clients - edit the network and add one")
 
 
+# DHCP import / export. Files from other DHCP servers (CSV, JSON, XML, dnsmasq leases / dhcp-host lines) become
+# reservations: always previewed first, applied only for the rows the admin selected, after a safety backup.
+
+DHCP_IMPORT_MAX = 2 * 1048576
+DHCP_IMPORT_ROWS = 5000
+IMPORT_FORMATS = ("auto", "csv", "json", "xml", "dnsmasq")
+# column / key names other tools use -> ours
+IMPORT_KEYS = {
+    "ip": "ip", "ipaddress": "ip", "ip_address": "ip", "address": "ip", "ipaddr": "ip", "fixedaddress": "ip",
+    "fixed_address": "ip", "yiaddr": "ip", "ipv4": "ip", "ipv4address": "ip",
+    "mac": "mac", "macaddress": "mac", "mac_address": "mac", "hwaddress": "mac", "hwaddr": "mac", "hardware": "mac",
+    "hardwareaddress": "mac", "chaddr": "mac", "ethernet": "mac",
+    "hostname": "hostname", "host": "hostname", "host_name": "hostname", "clienthostname": "hostname", "dnsname": "hostname",
+    "name": "name", "description": "name", "comment": "name", "desc": "name", "label": "name",
+    "vmid": "vmid", "vm": "vmid",
+    "state": "state", "status": "state", "leasestate": "state",
+    "type": "kind", "kind": "kind", "leasetype": "kind",
+    "expires": "expires", "expiry": "expires", "end": "expires", "leaseexpires": "expires",
+}
+STATIC_WORDS = ("reservation", "reserved", "static", "fixed", "manual")
+INACTIVE_WORDS = ("expired", "released", "declined", "free", "abandoned", "backup", "inactive")
+
+
+def _imp_key(k):
+    return IMPORT_KEYS.get(re.sub(r"[^a-z0-9]", "", str(k).lower()), "")
+
+
+def _imp_row(d):
+    """Any dict -> {ip, mac, hostname, name, vmid, state, kind} with our keys (unknown keys dropped)."""
+    out = {}
+    for k, v in d.items():
+        key = _imp_key(k)
+        if key and v not in (None, "") and key not in out:
+            out[key] = str(v).strip() if not isinstance(v, (dict, list)) else ""
+    return out
+
+
+XML_TOKEN = re.compile(r"<!--.*?-->|<!\[CDATA\[(.*?)\]\]>|<\?xml[^>]*\?>|<(/?)([A-Za-z_][\w.:-]*)"
+                       r"((?:\s+[\w.:-]+\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'))*)\s*(/?)>|([^<]+)", re.S)
+XML_ATTR = re.compile(r"([\w.:-]+)\s*=\s*(?:\"([^\"<]*)\"|'([^'<]*)')")
+XML_ENT = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
+
+
+def _xml_text(t):
+    def ent(m):
+        k = m.group(1)
+        if k.startswith("#"):
+            try:
+                return chr(int(k[2:], 16) if k[1:2] in "xX" else int(k[1:]))
+            except (ValueError, OverflowError):
+                raise ApiError("invalid character reference &%s;" % k)
+        if k not in XML_ENT:
+            raise ApiError("XML entity &%s; is refused (only the 5 built-in entities are allowed)" % k[:30])
+        return XML_ENT[k]
+    return re.sub(r"&([#\w]{1,10});", ent, t)
+
+
+def safe_xml(text):
+    """Parse untrusted XML with a small parser of our own (no expat needed): elements, attributes, text, CDATA and
+    comments only. DOCTYPE, entity declarations and processing instructions are refused, so nothing external is ever
+    loaded or expanded. Size, element and depth limits. -> ElementTree root element"""
+    if re.search(r"<!DOCTYPE|<!ENTITY|<\?(?!xml[\s?])", text, re.I):
+        raise ApiError("XML with a DOCTYPE, entities or processing instructions is refused - export it without them")
+    root, stack, count, pos = None, [], 0, 0
+    while pos < len(text):
+        m = XML_TOKEN.match(text, pos)
+        if not m:
+            raise ApiError("invalid XML near character %d" % pos)
+        pos = m.end()
+        cdata, close, tag, attrs, selfclose, chars = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+        if tag:
+            if close:
+                if not stack or stack[-1].tag != tag:
+                    raise ApiError("invalid XML: unexpected </%s>" % tag[:40])
+                stack.pop()
+                continue
+            count += 1
+            if count > 100000 or len(stack) > 64:
+                raise ApiError("XML file is too large or too deeply nested")
+            el = ET.Element(tag, {a.group(1): _xml_text(a.group(2) if a.group(2) is not None else a.group(3))
+                                  for a in XML_ATTR.finditer(attrs or "")})
+            if stack:
+                stack[-1].append(el)
+            elif root is None:
+                root = el
+            else:
+                raise ApiError("invalid XML: more than one root element")
+            if not selfclose:
+                stack.append(el)
+        elif chars is not None or cdata is not None:
+            t = cdata if cdata is not None else _xml_text(chars)
+            if stack:
+                stack[-1].text = (stack[-1].text or "") + t
+            elif t.strip():
+                raise ApiError("invalid XML: text outside the root element")
+    if root is None or stack:
+        raise ApiError("invalid XML: %s" % ("no element" if root is None else "<%s> is not closed" % stack[-1].tag[:40]))
+    return root
+
+
+def _xml_rows(root):
+    """Elements that carry an IP and a MAC - as attributes, child elements or <variable name="..."> children
+    (Kerio Control's config format)."""
+    rows = []
+    for el in root.iter():
+        d = {k: v for k, v in el.attrib.items()}
+        for c in list(el):
+            tag = c.tag.split("}")[-1]
+            if tag.lower() in ("variable", "var", "field", "property") and c.get("name"):
+                d.setdefault(c.get("name"), (c.text or "").strip())
+            elif len(c) == 0:
+                d.setdefault(tag, (c.text or "").strip())
+        r = _imp_row(d)
+        if r.get("mac") and r.get("ip"):
+            rows.append(r)
+        if len(rows) > DHCP_IMPORT_ROWS:
+            break
+    return rows
+
+
+def _dnsmasq_rows(text):
+    rows = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        f = line.split()
+        if len(f) >= 4 and f[0].isdigit() and MAC_RE.match(f[1].lower()):  # lease file: expiry mac ip host clientid
+            exp = int(f[0])
+            rows.append({"ip": f[2], "mac": f[1], "hostname": "" if f[3] == "*" else f[3], "kind": "lease",
+                         "state": "active" if exp == 0 or exp > time.time() else "expired"})
+            continue
+        if line.startswith("dhcp-host="):
+            line = line[len("dhcp-host="):]
+        parts = [p.strip() for p in line.split(",")]
+        mac = next((p for p in parts if MAC_RE.match(p.lower().replace("-", ":"))), "")
+        ip = next((p for p in parts if IPV4_RE.match(p)), "")
+        host = next((p for p in parts if p not in (mac, ip) and DHCP_HOST_RE.match(p.lower()) and not p.startswith(("set:", "tag:"))
+                     and not re.match(r"^(?:\d+[mhd]?|infinite)$", p)), "")
+        if mac or ip:
+            rows.append({"ip": ip, "mac": mac, "hostname": host, "kind": "reservation"})
+    return rows
+
+
+def import_parse(text, fmt="auto"):
+    """-> (detected format, [raw rows])"""
+    t = text.lstrip("﻿").strip()
+    if fmt == "auto":
+        fmt = "xml" if t.startswith("<") else "json" if t[:1] in "[{" else \
+            "dnsmasq" if re.search(r"^(?:\d{9,}\s+[0-9a-fA-F:]{17}\s|dhcp-host=)", t, re.M) else "csv"
+    if fmt == "json":
+        try:
+            data = json.loads(t)
+        except ValueError as e:
+            raise ApiError("invalid JSON: %s" % e)
+        if isinstance(data, dict):  # our own export, or {"leases": [...]} / {"reservations": [...]}
+            items = []
+            for k, v in data.items():
+                if isinstance(v, list):
+                    kind = "lease" if "lease" in k.lower() else "reservation" if re.search(r"reserv|static|host", k, re.I) else ""
+                    items += [dict(x, **({"kind": kind} if kind and "kind" not in x and "type" not in x else {}))
+                              for x in v if isinstance(x, dict)]
+            data = items
+        if not isinstance(data, list):
+            raise ApiError("JSON must be a list of entries (or an object with lists)")
+        rows = [_imp_row(x) for x in data if isinstance(x, dict)]
+    elif fmt == "xml":
+        rows = _xml_rows(safe_xml(t))
+    elif fmt == "dnsmasq":
+        rows = _dnsmasq_rows(t)
+    elif fmt == "csv":
+        lines = t.splitlines()
+        try:
+            dialect = csv.Sniffer().sniff("\n".join(lines[:20]), delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        reader = list(csv.reader(lines, dialect))
+        if not reader:
+            return fmt, []
+        head = [_imp_key(h) for h in reader[0]]
+        if "ip" in head and "mac" in head:
+            rows = [_imp_row(dict(zip(reader[0], r))) for r in reader[1:] if any(c.strip() for c in r)]
+        else:  # no header: guess the columns from the values
+            rows = _dnsmasq_rows("\n".join(",".join(r) for r in reader))
+    else:
+        raise ApiError("format must be one of: %s" % ", ".join(IMPORT_FORMATS))
+    if len(rows) > DHCP_IMPORT_ROWS:
+        raise ApiError("too many entries (max %d)" % DHCP_IMPORT_ROWS)
+    return fmt, rows
+
+
+def _imp_hostname(h):
+    h = re.sub(r"[^a-z0-9-]", "-", (h or "").lower().split(".")[0]).strip("-")[:63].strip("-")
+    return h if DHCP_HOST_RE.match(h) else ""
+
+
+def import_preview(n, text, fmt="auto", only_active=True, keep_existing=True, reserve_all=False):
+    """Classify every row: add / update / unchanged / conflict / skip, with the reason. Nothing is changed."""
+    fmt, raw = import_parse(text, fmt)
+    subnet = ipaddress.IPv4Network(n["subnet"])
+    own = {x["ip"]: "%%s is the address of %s" % n["bridge"] for x in bridge_networks(n["bridge"])}
+    if n["gateway"]:
+        own[n["gateway"]] = "%s is the gateway"
+    by_mac = {r["mac"]: r for r in n["reservations"]}
+    by_ip = {r["ip"]: r for r in n["reservations"]}
+    nics = {x["mac"]: x for x in guest_nics()}
+    seen_ip, seen_mac, rows = {}, {}, []
+    for i, r in enumerate(raw):
+        row = {"n": i + 1, "ip": r.get("ip", ""), "mac": r.get("mac", "").lower().replace("-", ":"),
+               "hostname": _imp_hostname(r.get("hostname") or r.get("name")), "name": "", "vmid": None, "nic": "",
+               "state": (r.get("state") or "").lower(), "kind": (r.get("kind") or "").lower(), "action": "add", "reason": ""}
+        nm = re.sub(r"[^A-Za-z0-9 _.:/@+-]", "", r.get("name") or (r.get("hostname") or ""))[:40].strip()
+        row["name"] = nm if nm != row["hostname"] else ""
+        g = nics.get(row["mac"])
+        if g:
+            row.update(vmid=g["vmid"], nic=g["nic"], name=row["name"] or (g["name"] if g["name"] != row["hostname"] else ""),
+                       guest="%s (%s, %s)" % (g["name"], g["vmid"], g["nic"]))
+            if g["bridge"] != n["bridge"]:
+                row["note"] = "the guest's NIC is on %s, not %s" % (g["bridge"], n["bridge"])
+        if r.get("vmid") and not row["vmid"] and str(r["vmid"]).isdigit():
+            row["vmid"] = int(r["vmid"])
+
+        def mark(action, reason):
+            row["action"], row["reason"] = action, reason
+        dynamic = row["kind"] in ("lease", "dynamic") or (row["kind"] and not any(w in row["kind"] for w in STATIC_WORDS))
+        try:
+            ip = ipaddress.IPv4Address(row["ip"])
+        except ValueError:
+            ip = None
+        if only_active and any(w in row["state"] for w in INACTIVE_WORDS):
+            mark("skip", "state %s (only active entries)" % row["state"])
+        elif dynamic and not reserve_all:
+            mark("skip", "a dynamic lease - tick \"Turn leases into reservations\" to import it")
+        elif not MAC_RE.match(row["mac"]) or int(row["mac"][:2], 16) & 1:
+            mark("conflict", "invalid MAC address %s" % (row["mac"] or "(empty)"))
+        elif ip is None:
+            mark("conflict", "invalid IP address %s" % (row["ip"] or "(empty)"))
+        elif ip not in subnet:
+            mark("conflict", "%s is outside %s" % (ip, subnet))
+        elif ip in (subnet.network_address, subnet.broadcast_address):
+            mark("conflict", "%s is the network or broadcast address" % ip)
+        elif str(ip) in own:
+            mark("conflict", own[str(ip)] % ip)
+        elif str(ip) in seen_ip:
+            mark("conflict", "IP %s is also in row %d" % (ip, seen_ip[str(ip)]))
+        elif row["mac"] in seen_mac:
+            mark("conflict", "MAC %s is also in row %d" % (row["mac"], seen_mac[row["mac"]]))
+        else:
+            cur, other = by_mac.get(row["mac"]), by_ip.get(str(ip))
+            if cur and cur["ip"] == str(ip) and (not row["hostname"] or row["hostname"] == cur["hostname"]):
+                mark("unchanged", "already reserved")
+            elif other and other["mac"] != row["mac"]:
+                mark("conflict", "%s is reserved for %s" % (ip, other["name"] or other["hostname"] or other["mac"]))
+            elif cur and keep_existing:
+                mark("skip", "this MAC already has a reservation (%s) - untick \"Keep existing reservations\" to replace it"
+                     % cur["ip"])
+            elif cur:
+                mark("update", "replaces %s (%s)" % (cur["ip"], cur["hostname"]) if cur["hostname"] else "replaces %s" % cur["ip"])
+            if row["action"] in ("add", "update") and row["hostname"]:
+                dup = next((x for x in n["reservations"] if x["hostname"] == row["hostname"] and x["mac"] != row["mac"]), None)
+                if dup:
+                    row["hostname"] = ""
+                    row["note2"] = "hostname already used by %s - imported without it" % dup["ip"]
+            seen_ip[str(ip)], seen_mac[row["mac"]] = row["n"], row["n"]
+        row["selected"] = row["action"] in ("add", "update")
+        rows.append(row)
+    counts = {}
+    for r in rows:
+        counts[r["action"]] = counts.get(r["action"], 0) + 1
+    return {"format": fmt, "rows": rows, "counts": counts}
+
+
+def import_apply(n, preview, selected):
+    """New reservation list from the selected add/update rows -> (reservations, added, updated)."""
+    res = [dict(r) for r in n["reservations"]]
+    added = updated = 0
+    for row in preview["rows"]:
+        if row["n"] not in selected or row["action"] not in ("add", "update"):
+            continue
+        data = {k: row[k] for k in ("mac", "ip", "hostname", "name", "vmid", "nic")}
+        cur = next((i for i, r in enumerate(res) if r["mac"] == row["mac"]), None)
+        rid = res[cur]["id"] if cur is not None else None
+        others = [r for r in res if r["mac"] != row["mac"]]
+        try:
+            r = validate_dhcp_res(data, n, others, rid)
+        except ApiError as e:
+            raise ApiError("row %d (%s): %s - nothing was imported" % (row["n"], row["ip"], e))
+        if cur is None:
+            res.append(r)
+            added += 1
+        else:
+            res[cur] = r
+            updated += 1
+    return res, added, updated
+
+
+def dhcp_export(n, fmt, with_leases=False):
+    """-> (filename, content type, text)"""
+    rows = [dict(r, type="reservation", state="", expires="") for r in n["reservations"]]
+    if with_leases:
+        res_macs = {r["mac"] for r in n["reservations"]}
+        rows += [{"ip": l["ip"], "mac": l["mac"], "hostname": l["hostname"], "name": "", "vmid": "", "nic": "",
+                  "type": "lease", "state": l["state"], "expires": l["expires"]} for l in dhcp_leases(n) if l["mac"] not in res_macs]
+    base = "pve-gateway-dhcp-%s-%s" % (n["bridge"], time.strftime("%Y%m%d"))
+    cols = ("ip", "mac", "hostname", "name", "vmid", "nic", "type", "state", "expires")
+    if fmt == "json":
+        return base + ".json", "application/json; charset=utf-8", json.dumps({"bridge": n["bridge"], "subnet": n["subnet"], "range": [n["start"], n["end"]],
+                                                               "reservations": [{k: r.get(k) for k in cols if k not in ("type", "state", "expires")}
+                                                                                for r in rows if r["type"] == "reservation"],
+                                                               "leases": [{k: r.get(k) for k in ("ip", "mac", "hostname", "state", "expires")}
+                                                                          for r in rows if r["type"] == "lease"]}, indent=2) + "\n"
+    if fmt == "dnsmasq":
+        out = ["# DHCP reservations of %s (%s) - pve-gateway %s" % (n["bridge"], n["subnet"], VERSION)]
+        out += ["dhcp-host=%s,%s%s" % (r["mac"], r["ip"], "," + r["hostname"] if r["hostname"] else "") for r in rows
+                if r["type"] == "reservation"]
+        out += ["# lease: %s %s %s (%s)" % (r["mac"], r["ip"], r["hostname"] or "*", r["state"]) for r in rows if r["type"] == "lease"]
+        return base + ".conf", "text/plain; charset=utf-8", "\n".join(out) + "\n"
+    if fmt != "csv":
+        raise ApiError("format must be csv, json or dnsmasq")
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(cols)
+    for r in rows:
+        w.writerow(["" if r.get(k) is None else r.get(k) for k in cols])
+    return base + ".csv", "text/csv; charset=utf-8", buf.getvalue()
+
+
 # --------------------------------------------------------------------------- updates
 
 UPDATE = {"latest": None, "changes": [], "checked": None, "error": None, "running": False, "started": None}
@@ -5291,7 +5620,7 @@ def update_checker():
 
 BACKUP_NAME_RE = re.compile(r"^pve-gateway-\d{8}-\d{6}(?:-[a-z0-9-]{1,24})?\.tar\.gz$")
 BACKUP_MAX = 30 * 1024 * 1024  # uploaded / unpacked size limit
-BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "pre-change": 20, "upload": 10}
+BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "pre-change": 20, "pre-import": 10, "upload": 10}
 # which config keys each restorable part covers; host-specific keys (listen, port, cert, key, nginx_conf,
 # nginx_stream_conf, acme_webroot, letsencrypt_dir, protected_ports) are never taken from a backup
 BACKUP_PARTS = {
@@ -6305,7 +6634,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "wan": sorted(wan), "dnsmasq": dnsmasq_present(), "job": SDN_JOB,
                                    "release": sh(["dhcp_release"])[0] != 127, "nics": guest_nics(),
                                    "port67": dhcp_port_users(), "resolvers": host_resolvers()})
-        m = re.match(r"^/api/dhcp(?:/([0-9a-f]{1,16})(?:/(reservations|release|probe)(?:/([0-9a-f]{1,16}))?)?)?$", path)
+        m = re.match(r"^/api/dhcp(?:/([0-9a-f]{1,16})(?:/(reservations|release|probe|import|export)(?:/([0-9a-f]{1,16}))?)?)?$", path)
         if m:
             return self.dhcp_api(method, m.group(1), m.group(2), m.group(3), user)
         m = re.match(r"^/api/nat(?:/([0-9a-f]{1,16}))?$", path)
@@ -6681,6 +7010,42 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(200, {"ok": True, "cert": want})
 
     def dhcp_api(self, method, nid, sub, rid, user):
+        if sub == "export" and method == "GET":
+            net = next((n for n in STATE["cfg"]["dhcp"]["networks"] if n["id"] == nid), None)
+            if not net:
+                raise ApiError("DHCP network not found", 404)
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            name, ctype, text = dhcp_export(net, (q.get("format") or ["csv"])[0], (q.get("leases") or ["0"])[0] == "1")
+            log("%s exported the DHCP reservations of %s (%s)" % (user, net["bridge"], name))
+            return self.send(200, text, ctype, headers=[("Content-Disposition", 'attachment; filename="%s"' % name)])
+        if sub == "import" and method == "POST":
+            try:
+                d = json.loads(self.body_raw(DHCP_IMPORT_MAX) or b"{}")
+            except ValueError:
+                raise ApiError("invalid JSON")
+            text, fmt = str(d.get("text", "")), str(d.get("format", "auto"))
+            if fmt not in IMPORT_FORMATS:
+                raise ApiError("format must be one of: %s" % ", ".join(IMPORT_FORMATS))
+            if not text.strip():
+                raise ApiError("the file is empty")
+            opts = {k: bool(d.get(k, dflt)) for k, dflt in (("only_active", True), ("keep_existing", True), ("reserve_all", False))}
+            with LOCK:
+                cfg = STATE["cfg"]
+                nets = json.loads(json.dumps(cfg["dhcp"]["networks"]))
+                idx = next((i for i, n in enumerate(nets) if n["id"] == nid), None)
+                if idx is None:
+                    raise ApiError("DHCP network not found", 404)
+                pv = import_preview(nets[idx], text, fmt, **opts)
+                if d.get("mode", "preview") != "apply":
+                    return self.send(200, pv)
+                selected = {int(x) for x in _as_list(d.get("rows", [])) if str(x).isdigit()}
+                res, added, updated = import_apply(nets[idx], pv, selected)
+                if not added and not updated:
+                    raise ApiError("nothing to import - select rows marked add or update")
+                nets[idx]["reservations"] = res
+                what = "imported %d new and %d changed DHCP reservation(s) on %s (%s)" % (added, updated, nets[idx]["bridge"], pv["format"])
+                out = txn(dict(cfg, dhcp=dict(cfg["dhcp"], networks=nets)), user, what, safety="pre-import", dry_run=self.dry_run())
+            return self.send(200, {"ok": True, "added": added, "updated": updated, "safety": out["safety"]})
         if sub == "probe" and method == "POST":
             net = next((n for n in STATE["cfg"]["dhcp"]["networks"] if n["id"] == nid), None)
             if not net:
@@ -8673,6 +9038,70 @@ I18N = {
     "DHCP on {0}: other DHCP server": ["DHCP на {0}: другой DHCP-сервер", "{0} da DHCP: boshqa DHCP server"],
     "DHCP on {0}: DNS": ["DHCP на {0}: DNS", "{0} da DHCP: DNS"],
     "no DNS server for clients - edit the network and add one": ["для клиентов не задан DNS-сервер - измените сеть и добавьте его", "mijozlar uchun DNS server yoʻq - tarmoqni tahrirlab, uni qoʻshing"],
+    # DHCP import / export
+    "Import…": ["Импорт…", "Import…"],
+    "Export…": ["Экспорт…", "Eksport…"],
+    "Import": ["Импортировать", "Import qilish"],
+    "Import {0}": ["Импортировать {0}", "{0} tasini import qilish"],
+    "Download the reservations": ["Скачать резервации", "Rezervlarni yuklab olish"],
+    "CSV with leases": ["CSV с арендами", "Ijaralar bilan CSV"],
+    "JSON with leases": ["JSON с арендами", "Ijaralar bilan JSON"],
+    "dnsmasq (dhcp-host=)": ["dnsmasq (dhcp-host=)", "dnsmasq (dhcp-host=)"],
+    "Import reservations": ["Импорт резерваций", "Rezervlarni import qilish"],
+    "Import reservations · {0}": ["Импорт резерваций · {0}", "Rezervlarni import qilish · {0}"],
+    "From another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config export) or dnsmasq (lease file, dhcp-host= lines). Nothing changes until you check the preview and click Import.": ["Из другого DHCP-сервера: CSV (со столбцами IP и MAC), JSON, XML (в том числе экспорт конфигурации Kerio Control) или dnsmasq (файл аренд, строки dhcp-host=). Ничего не меняется, пока вы не проверите предпросмотр и не нажмёте «Импортировать».", "Boshqa DHCP serverdan: CSV (IP va MAC ustunlari bilan), JSON, XML (Kerio Control konfiguratsiya eksporti ham) yoki dnsmasq (ijara fayli, dhcp-host= qatorlari). Oldindan koʻrishni tekshirib, «Import qilish»ni bosmaguningizcha hech narsa oʻzgarmaydi."],
+    "File": ["Файл", "Fayl"],
+    "Format": ["Формат", "Format"],
+    "Format: {0}": ["Формат: {0}", "Format: {0}"],
+    "detect automatically": ["определить автоматически", "avtomatik aniqlash"],
+    "Only active entries (skip expired, released, declined)": ["Только активные записи (пропустить истёкшие, освобождённые, отклонённые)", "Faqat faol yozuvlar (muddati oʻtgan, boʻshatilgan, rad etilganlarni oʻtkazib yuborish)"],
+    "Keep existing reservations (a MAC that already has one is skipped)": ["Сохранить существующие резервации (MAC, у которого она уже есть, пропускается)", "Mavjud rezervlarni saqlash (rezervi bor MAC oʻtkazib yuboriladi)"],
+    "Turn leases into reservations (otherwise only static entries are imported)": ["Превратить аренды в резервации (иначе импортируются только статические записи)", "Ijaralarni rezervga aylantirish (aks holda faqat statik yozuvlar import qilinadi)"],
+    "Name / guest": ["Имя / гость", "Nom / mehmon"],
+    "Why": ["Причина", "Sabab"],
+    "add": ["добавить", "qoʻshish"],
+    "update": ["заменить", "almashtirish"],
+    "unchanged": ["без изменений", "oʻzgarishsiz"],
+    "conflict": ["конфликт", "ziddiyat"],
+    "skip": ["пропустить", "oʻtkazib yuborish"],
+    "Import {0} reservation(s) into {1}?": ["Импортировать резерваций: {0} в {1}?", "{1} ga {0} ta rezervni import qilasizmi?"],
+    "A safety backup is taken first (Settings > Backups). dnsmasq reloads its reservations; nothing else changes.": ["Сначала делается страховочный бэкап (Настройки > Бэкапы). dnsmasq перечитывает резервации; больше ничего не меняется.", "Avval himoya bekapi olinadi (Sozlamalar > Bekaplar). dnsmasq rezervlarni qayta oʻqiydi; boshqa hech narsa oʻzgarmaydi."],
+    "Imported: {0} new, {1} changed": ["Импортировано: новых {0}, изменённых {1}", "Import qilindi: {0} ta yangi, {1} ta oʻzgargan"],
+    "the file is too large (max 2 MB)": ["файл слишком большой (не больше 2 МБ)", "fayl juda katta (koʻpi bilan 2 MB)"],
+    "the file is empty": ["файл пустой", "fayl boʻsh"],
+    "format must be one of: {0}": ["формат должен быть одним из: {0}", "format quyidagilardan biri boʻlishi kerak: {0}"],
+    "format must be csv, json or dnsmasq": ["формат должен быть csv, json или dnsmasq", "format csv, json yoki dnsmasq boʻlishi kerak"],
+    "JSON must be a list of entries (or an object with lists)": ["JSON должен быть списком записей (или объектом со списками)", "JSON yozuvlar roʻyxati (yoki roʻyxatli obyekt) boʻlishi kerak"],
+    "invalid JSON: {0}": ["неверный JSON: {0}", "notoʻgʻri JSON: {0}"],
+    "too many entries (max {0})": ["слишком много записей (не больше {0})", "yozuvlar juda koʻp (koʻpi bilan {0})"],
+    "nothing to import - select rows marked add or update": ["нечего импортировать - выберите строки с действием «добавить» или «заменить»", "import qilinadigan narsa yoʻq - «qoʻshish» yoki «almashtirish» belgili qatorlarni tanlang"],
+    "row {0} ({1}): {2} - nothing was imported": ["строка {0} ({1}): {2} - ничего не импортировано", "{0}-qator ({1}): {2} - hech narsa import qilinmadi"],
+    "XML with a DOCTYPE, entities or processing instructions is refused - export it without them": ["XML с DOCTYPE, сущностями или инструкциями обработки отклоняется - экспортируйте его без них", "DOCTYPE, entity yoki processing instruction’li XML rad etiladi - uni ularsiz eksport qiling"],
+    "XML entity &{0}; is refused (only the 5 built-in entities are allowed)": ["XML-сущность &{0}; отклонена (разрешены только 5 встроенных)", "&{0}; XML entity rad etildi (faqat 5 ta oʻrnatilgan entity ruxsat etilgan)"],
+    "XML file is too large or too deeply nested": ["XML-файл слишком большой или слишком глубоко вложен", "XML fayl juda katta yoki juda chuqur ichma-ich"],
+    "invalid XML near character {0}": ["неверный XML около символа {0}", "{0}-belgi atrofida notoʻgʻri XML"],
+    "invalid XML: unexpected </{0}>": ["неверный XML: неожиданный </{0}>", "notoʻgʻri XML: kutilmagan </{0}>"],
+    "invalid XML: more than one root element": ["неверный XML: больше одного корневого элемента", "notoʻgʻri XML: bittadan ortiq ildiz element"],
+    "invalid XML: text outside the root element": ["неверный XML: текст вне корневого элемента", "notoʻgʻri XML: ildiz elementdan tashqaridagi matn"],
+    "invalid XML: no element": ["неверный XML: нет элементов", "notoʻgʻri XML: element yoʻq"],
+    "invalid XML: <{0}> is not closed": ["неверный XML: <{0}> не закрыт", "notoʻgʻri XML: <{0}> yopilmagan"],
+    "invalid character reference &{0};": ["неверная ссылка на символ &{0};", "notoʻgʻri belgi havolasi &{0};"],
+    "state {0} (only active entries)": ["состояние {0} (только активные записи)", "holat: {0} (faqat faol yozuvlar)"],
+    "a dynamic lease - tick \"Turn leases into reservations\" to import it": ["динамическая аренда - отметьте «Превратить аренды в резервации», чтобы импортировать её", "dinamik ijara - uni import qilish uchun «Ijaralarni rezervga aylantirish»ni belgilang"],
+    "invalid MAC address {0}": ["неверный MAC-адрес {0}", "notoʻgʻri MAC manzil {0}"],
+    "invalid IP address {0}": ["неверный IP-адрес {0}", "notoʻgʻri IP manzil {0}"],
+    "{0} is outside {1}": ["{0} вне {1}", "{0} {1} dan tashqarida"],
+    "{0} is the network or broadcast address": ["{0} - адрес сети или широковещательный адрес", "{0} tarmoq yoki broadcast manzili"],
+    "IP {0} is also in row {1}": ["IP {0} есть и в строке {1}", "IP {0} {1}-qatorda ham bor"],
+    "MAC {0} is also in row {1}": ["MAC {0} есть и в строке {1}", "MAC {0} {1}-qatorda ham bor"],
+    "already reserved": ["уже зарезервирован", "allaqachon rezervlangan"],
+    "{0} is reserved for {1}": ["{0} зарезервирован за {1}", "{0} {1} uchun rezervlangan"],
+    "this MAC already has a reservation ({0}) - untick \"Keep existing reservations\" to replace it": ["у этого MAC уже есть резервация ({0}) - снимите «Сохранить существующие резервации», чтобы заменить её", "bu MAC’da allaqachon rezerv bor ({0}) - almashtirish uchun «Mavjud rezervlarni saqlash» belgisini olib tashlang"],
+    "replaces {0}": ["заменяет {0}", "{0} ni almashtiradi"],
+    "replaces {0} ({1})": ["заменяет {0} ({1})", "{0} ({1}) ni almashtiradi"],
+    "hostname already used by {0} - imported without it": ["имя хоста уже использует {0} - импортировано без него", "xost nomini allaqachon {0} ishlatmoqda - usiz import qilindi"],
+    "the guest's NIC is on {0}, not {1}": ["сетевая карта гостя на {0}, а не на {1}", "mehmonning tarmoq kartasi {1} da emas, {0} da"],
+    "{0} is the address of {1}": ["{0} - адрес {1}", "{0} - {1} manzili"],
     # Outbound NAT
     "Outbound NAT": ["Исходящий NAT", "Chiquvchi NAT"],
     "+ NAT rule": ["+ Правило NAT", "+ NAT qoidasi"],
@@ -9291,6 +9720,28 @@ INDEX_HTML = r"""<!doctype html>
   </form>
 </dialog>
 
+<dialog id="dhcpImpDlg" class="wide-dlg">
+  <form id="dhcpImpForm" class="form">
+    <h2 id="dhcpImpTitle">Import reservations</h2>
+    <p class="muted small">From another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config
+      export) or dnsmasq (lease file, dhcp-host= lines). Nothing changes until you check the preview and click Import.</p>
+    <div class="grid">
+      <label class="wide">File<input type="file" name="file" accept=".csv,.json,.xml,.conf,.leases,.txt,text/*"></label>
+      <label>Format<select name="format"><option value="auto">detect automatically</option><option value="csv">CSV</option>
+        <option value="json">JSON</option><option value="xml">XML</option><option value="dnsmasq">dnsmasq</option></select></label>
+      <label class="check wide"><input type="checkbox" name="only_active" checked> Only active entries (skip expired, released, declined)</label>
+      <label class="check wide"><input type="checkbox" name="keep_existing" checked> Keep existing reservations (a MAC that already has one is skipped)</label>
+      <label class="check wide"><input type="checkbox" name="reserve_all"> Turn leases into reservations (otherwise only static entries are imported)</label>
+    </div>
+    <p id="dhcpImpSum" class="small"></p>
+    <div class="scroll imp-table" id="dhcpImpBox" hidden><table>
+      <thead><tr><th></th><th class="num">#</th><th>IP</th><th>MAC</th><th>Hostname</th><th>Name / guest</th><th>Action</th><th>Why</th></tr></thead>
+      <tbody id="dhcpImpRows"></tbody></table></div>
+    <p id="dhcpImpErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit" id="dhcpImpGo" disabled>Import</button></div>
+  </form>
+</dialog>
+
 <dialog id="dhcpRDlg">
   <form id="dhcpRForm" class="form">
     <h2 id="dhcpRTitle">Reservation</h2>
@@ -9563,7 +10014,8 @@ button.net:hover{border-color:var(--muted)}button.net.wan{border-color:var(--acc
 form > .hint{margin:12px 0 0}
 #wcFields:empty{display:none}
 .names a{color:var(--fg);text-decoration:none;font-weight:500}.names a:hover{text-decoration:underline}
-.dhcp-card{padding:12px 14px;margin-bottom:12px}.dhcp-card .dhcp-head{margin:0 0 6px}.dhcp-card .dhcp-tools{margin:6px 0}.dhcp-card .meta{color:var(--muted);font-size:12px;margin:0}.dhcp-card .sub-head{flex-wrap:wrap;gap:8px}.dhcp-card pre{max-height:120px;overflow:auto}
+.dhcp-card{padding:12px 14px;margin-bottom:12px}.export-sel{width:auto}.imp-count{margin-left:10px}.imp-count b{margin-left:4px}.imp-table{max-height:320px;overflow:auto}
+dialog.wide-dlg{width:min(980px,96vw)}.dhcp-card .dhcp-head{margin:0 0 6px}.dhcp-card .dhcp-tools{margin:6px 0}.dhcp-card .meta{color:var(--muted);font-size:12px;margin:0}.dhcp-card .sub-head{flex-wrap:wrap;gap:8px}.dhcp-card pre{max-height:120px;overflow:auto}
 .names .alias{display:block;color:var(--muted);font-size:12px}.warn-text{color:var(--warn)}
 .pending-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:12px;border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 #view-network .sub-head{flex-wrap:wrap}#view-network .sub-head button{white-space:nowrap}
@@ -10680,7 +11132,8 @@ function dhcpCard(n) {
     probe ? el('p', {class: probe.err ? 'err' : 'small'}, probe.err || (probe.offers.length ? null : 'No DHCP server answered.'),
       ...(probe.offers || []).map(o => el('span', {class: 'chip ' + (o.this_host ? 'ok' : 'bad'), title: 'offered ' + o.offer,
         textContent: o.server + (o.this_host ? ' (this host)' : ' (another server!)')}))) : null,
-    el('div', {class: 'sub-head dhcp-tools'}, search, el('span', {class: 'spacer'}),
+    el('div', {class: 'sub-head dhcp-tools'}, search, el('span', {class: 'spacer'}), exportMenu(n),
+      el('button', {class: 'ghost', textContent: 'Import…', onclick: () => openImport(n)}),
       el('button', {class: 'ghost', textContent: '+ Reservation', onclick: () => openDhcpRes(n, null)})),
     el('div', {class: 'scroll'}, el('table', {},
       el('thead', {}, el('tr', {}, ...['IP', 'MAC', 'Hostname', 'Guest', 'Status', 'Expires', ''].map(h => el('th', {textContent: h})))),
@@ -10688,6 +11141,78 @@ function dhcpCard(n) {
     !rows.length ? el('p', {class: 'muted small', textContent: 'No leases or reservations yet.'}) : null);
   return card;
 }
+// import / export of reservations
+let IMP = {net: null, text: '', preview: null};
+const IMP_CHIP = {add: 'ok', update: 'warn', unchanged: '', conflict: 'bad', skip: ''};
+function openImport(n) {
+  IMP = {net: n, text: '', preview: null}; const f = $('#dhcpImpForm');
+  f.reset(); $('#dhcpImpTitle').textContent = 'Import reservations · ' + n.bridge;
+  $('#dhcpImpSum').textContent = ''; $('#dhcpImpErr').textContent = ''; $('#dhcpImpBox').hidden = true; $('#dhcpImpGo').disabled = true;
+  $('#dhcpImpDlg').showModal();
+}
+function impBody(mode, rows) {
+  const f = $('#dhcpImpForm');
+  return {text: IMP.text, format: f.format.value, only_active: f.only_active.checked, keep_existing: f.keep_existing.checked,
+    reserve_all: f.reserve_all.checked, mode, rows};
+}
+async function impPreview() {
+  $('#dhcpImpErr').textContent = ''; $('#dhcpImpGo').disabled = true;
+  if (!IMP.text) return;
+  try { IMP.preview = await api('POST', '/api/dhcp/' + IMP.net.id + '/import', impBody('preview')); }
+  catch (e) { IMP.preview = null; $('#dhcpImpBox').hidden = true; $('#dhcpImpSum').textContent = ''; $('#dhcpImpErr').textContent = e.message; return; }
+  renderImport();
+}
+function renderImport() {
+  const p = IMP.preview, c = p.counts;
+  $('#dhcpImpSum').replaceChildren(el('span', {textContent: 'Format: ' + p.format}),
+    ...['add', 'update', 'unchanged', 'conflict', 'skip'].filter(k => c[k]).map(k => el('span', {class: 'imp-count'},
+      el('span', {class: 'chip ' + (IMP_CHIP[k] || ''), textContent: k}), el('b', {textContent: c[k]}))));
+  $('#dhcpImpBox').hidden = !p.rows.length;
+  $('#dhcpImpRows').replaceChildren(...p.rows.map(r => el('tr', {class: ['conflict', 'skip', 'unchanged'].includes(r.action) ? 'off' : ''},
+    el('td', {}, el('input', {type: 'checkbox', checked: r.selected, disabled: !['add', 'update'].includes(r.action), onchange: e => { r.selected = e.target.checked; impCount(); }})),
+    el('td', {class: 'num muted', textContent: r.n}),
+    el('td', {class: 'mono', textContent: r.ip}),
+    el('td', {class: 'mono small', textContent: r.mac}),
+    el('td', {class: 'no-tr', textContent: r.hostname}),
+    el('td', {class: 'small no-tr', textContent: [r.name, r.guest].filter(Boolean).join(' · ')}),
+    el('td', {}, el('span', {class: 'chip ' + (IMP_CHIP[r.action] || ''), textContent: r.action})),
+    el('td', {class: 'small'}, ...[r.reason, r.note, r.note2].filter(Boolean).map(t => el('div', {textContent: t}))))));
+  impCount();
+}
+function impCount() {
+  const n = IMP.preview ? IMP.preview.rows.filter(r => r.selected).length : 0;
+  $('#dhcpImpGo').disabled = !n; $('#dhcpImpGo').textContent = n ? 'Import ' + n : 'Import';
+}
+$('#dhcpImpForm').file.addEventListener('change', e => {
+  const file = e.target.files[0]; IMP.text = ''; IMP.preview = null;
+  if (!file) return;
+  if (file.size > 2 * 1048576) { $('#dhcpImpErr').textContent = 'the file is too large (max 2 MB)'; return; }
+  const rd = new FileReader();
+  rd.onload = () => { IMP.text = String(rd.result || ''); impPreview(); };
+  rd.readAsText(file);
+});
+for (const k of ['format', 'only_active', 'keep_existing', 'reserve_all']) $('#dhcpImpForm')[k].addEventListener('change', impPreview);
+$('#dhcpImpForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const rows = IMP.preview.rows.filter(r => r.selected).map(r => r.n);
+  if (!await ask('Import ' + rows.length + ' reservation(s) into ' + IMP.net.bridge + '?', 'A safety backup is taken first (Settings > Backups). dnsmasq reloads its reservations; nothing else changes.', 'Import')) return;
+  try { const r = await api('POST', '/api/dhcp/' + IMP.net.id + '/import', impBody('apply', rows));
+    flash('Imported: ' + r.added + ' new, ' + r.updated + ' changed'); $('#dhcpImpDlg').close(); }
+  catch (err) { $('#dhcpImpErr').textContent = err.message; }
+  loadDhcp();
+});
+function exportMenu(n) {
+  return el('select', {class: 'export-sel', title: 'Download the reservations', onchange: e => {
+    const [fmt, leases] = e.target.value.split(':'); e.target.value = '';
+    if (!fmt) return;
+    const a = el('a', {href: '/api/dhcp/' + n.id + '/export?format=' + fmt + (leases ? '&leases=1' : ''), download: ''});
+    document.body.append(a); a.click(); a.remove(); }},
+    el('option', {value: '', textContent: 'Export…'}),
+    el('option', {value: 'csv', textContent: 'CSV'}), el('option', {value: 'csv:1', textContent: 'CSV with leases'}),
+    el('option', {value: 'json', textContent: 'JSON'}), el('option', {value: 'json:1', textContent: 'JSON with leases'}),
+    el('option', {value: 'dnsmasq', textContent: 'dnsmasq (dhcp-host=)'}));
+}
+
 async function saveDhcp(url, data, question, isToggle) {
   const method = data === null ? 'DELETE' : /\/[0-9a-f]+$/.test(url) ? 'PUT' : 'POST';
   const dlg = [...document.querySelectorAll('#dhcpDlg, #dhcpRDlg')].find(x => x.open), errEl = dlg && dlg.querySelector('.err');

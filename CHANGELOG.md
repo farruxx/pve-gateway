@@ -4,6 +4,19 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.20.0 - 2026-12-07
+- Native DHCP: import reservations from another DHCP server - CSV (any column order, `,` `;` or tab), JSON, XML
+  (generic, and Kerio Control's `<variable name=...>` format) and dnsmasq lease files / `dhcp-host=` lines.
+- Every import is previewed first: each row is marked add, update, unchanged, conflict or skip with the reason
+  (bad IP / MAC, outside the subnet, network / broadcast / gateway / bridge address, duplicate IP or MAC in the file,
+  IP reserved for another MAC, expired / released entry, dynamic lease). MACs are matched to the guests' NICs.
+- Options: only active entries, keep existing reservations, turn leases into reservations. Only the selected rows are
+  imported, after a safety backup (`pre-import`); importing the same file again changes nothing.
+- XML from untrusted files is read by a small parser of pve-gateway's own: DOCTYPE, entity declarations and processing
+  instructions are refused, nothing external is ever loaded or expanded (and expat is not needed).
+- Export reservations (optionally with leases) as CSV, JSON or dnsmasq `dhcp-host=` lines.
+- Sample import files in `dev/samples/` (dev only).
+
 ## 1.19.0 - 2026-12-07
 - Native DHCP on the Network tab: DHCP for guests on an ordinary Linux bridge, without SDN. pve-gateway runs one
   dnsmasq per bridge (`pvegw-dhcp@<bridge>`, DHCP only, `port=0`), separate from Proxmox SDN's `dnsmasq@<zone>`.
