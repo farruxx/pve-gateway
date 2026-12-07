@@ -242,6 +242,8 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `forward-drop` | sets the FORWARD policy to DROP |
 | `pvefw-first` | moves pve-firewall's jump above ours (warning) |
 | `foreign-dnat` | puts another DNAT rule above our hook (warning) |
+| `dhcp-port-busy` | another DHCP server listens on UDP 67 on all interfaces (native DHCP refuses to start) |
+| `rogue-dhcp` | a second DHCP server answers on `vmbr1` (shown by Check for other DHCP servers) |
 | `nat-foreign-overlap` | adds an SDN-style SNAT for `10.20.30.0/24` out of `vmbr0` (warning next to a NAT rule for that network) |
 | `traffic` | sends a burst of hits to the counters |
 | `nginx-stopped` | stops nginx, so domain tests fail |
@@ -315,6 +317,17 @@ The rule goes into pve-gateway's own chain (`PVEGW_POST`): `-s NET -o IF ! -d NE
 - **Other tools' NAT:** source NAT rules in `POSTROUTING` that pve-gateway doesn't own (Proxmox SDN's *SNAT* option, a `post-up ... MASQUERADE` line in `/etc/network/interfaces`) that match the same traffic are shown as warnings on the Network tab and in Debug. They are never changed; pve-gateway's rule runs first.
 - **Keep or revert:** a change on the WAN interface must be confirmed within 60 s (see below).
 - **Preview:** saving shows the generated iptables lines first.
+
+## Native DHCP
+
+The **Network** tab can run DHCP for guests on an ordinary Linux bridge (`vmbr1`, ...), without SDN. pve-gateway runs one dnsmasq per bridge as `pvegw-dhcp@<bridge>`: DHCP only (`port=0`, no DNS), bound to that bridge, with its config in `/etc/pve-gateway/dhcp/<bridge>.conf` and its leases in `/var/lib/pve-gateway/dhcp/<bridge>.leases`. It doesn't touch Proxmox SDN's `dnsmasq@<zone>` instances or `dnsmasq.service`. dnsmasq itself comes from apt (**Install dnsmasq** on the tab turns its default service off).
+
+- **Settings per bridge:** the range, excluded addresses, the gateway (default: the bridge's address), DNS servers (default: the host's), lease time, a domain, and *only guests with a reservation get an address*.
+- **Checks before starting:** the bridge has an IPv4 address; the range is inside its subnet and leaves out the network, broadcast, gateway and bridge addresses; nothing else on this host listens on UDP 67; the bridge is not the WAN interface (unless you allow it) and not an SDN VNet with DHCP. The generated config is checked with `dnsmasq --test` first.
+- **Reservations:** a MAC always gets the same IP (and hostname). Pick the guest's network device and the MAC is filled in. The guest's own hostname is never changed, and one VM with several NICs gets one reservation per MAC. Changing only reservations reloads dnsmasq (no restart).
+- **Leases:** the table shows reservations, current leases and leases that expired in the last 30 days, with the VM / CT each MAC belongs to. Search by IP, MAC, hostname or VM. **Reserve** turns a lease into a reservation; **Release** frees a lease on the server (the device keeps the address until it renews - use it for devices that are gone).
+- **Other DHCP servers:** a router VM or the provider's box on the same network would hand out addresses too. **Check for other DHCP servers** sends one DHCP request on the bridge (only when you click it) and lists every server that answers.
+- The host firewall lets DHCP requests in on these bridges. Debug shows each instance's health, config, leases and journal.
 
 ## Network: DHCP, IPAM and DNS (Proxmox SDN)
 
@@ -441,7 +454,7 @@ Copies are kept on the host in `/etc/pve-gateway/backups` (folder 0700, files 06
 
 Download a copy to keep it somewhere else. That's also how you move pve-gateway to a new host: install it there, upload the file, restore.
 
-**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
+**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, native DHCP, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
 - **Never restored:** host-specific settings (listen port, the UI's TLS certificate, file paths).
 - **Firewall:** a restored, enabled firewall must be confirmed within 60 s, like any firewall change.
 - **Lock-out guard:** web UI access settings that would lock you out are refused.

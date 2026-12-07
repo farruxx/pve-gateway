@@ -4,6 +4,21 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.19.0 - 2026-12-07
+- Native DHCP on the Network tab: DHCP for guests on an ordinary Linux bridge, without SDN. pve-gateway runs one
+  dnsmasq per bridge (`pvegw-dhcp@<bridge>`, DHCP only, `port=0`), separate from Proxmox SDN's `dnsmasq@<zone>`.
+  Range, exclusions, gateway, DNS servers, lease time, domain, and "only guests with a reservation".
+- Reservations (MAC -> IP, hostname), leases with the guest each MAC belongs to (VM/CT, NIC), expired leases kept
+  for 30 days, search by IP, MAC, hostname or VM, Reserve from a lease, Release a lease. Changing only reservations
+  reloads dnsmasq (SIGHUP) instead of restarting it.
+- Checks before starting: the bridge has IPv4, the range is inside its subnet and leaves out the network, broadcast,
+  gateway and bridge addresses, reservations are unique, no other DHCP server on UDP 67 of this host, not the WAN
+  interface (unless allowed), not an SDN VNet with DHCP; `dnsmasq --test` before anything is applied.
+- "Check for other DHCP servers" sends one DHCPDISCOVER on the bridge (only when you click it) and lists who answers.
+- The host firewall lets DHCP in on these bridges. Health checks and raw config, leases and journal in Debug.
+- Backups: new restorable part "Native DHCP (settings and reservations)".
+- New mock scenarios `dhcp-port-busy` and `rogue-dhcp`.
+
 ## 1.18.0 - 2026-12-07
 - Outbound NAT on the Network tab: guests on a private network reach the internet with the host's address
   (masquerade, or SNAT to a fixed address of the outgoing interface), without a router VM. The rules live in

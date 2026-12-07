@@ -52,6 +52,8 @@ SCENARIOS = {
     "forward-drop": "set FORWARD policy to DROP",
     "pvefw-first": "move pve-firewall's jump above ours in FORWARD",
     "foreign-dnat": "insert someone else's DNAT rule at the top of PREROUTING",
+    "dhcp-port-busy": "another DHCP server (isc-dhcp-server) listens on UDP 67 on all interfaces",
+    "rogue-dhcp": "a second DHCP server (a forgotten router VM) answers on vmbr1 - shows up in Check for other DHCP servers",
     "nat-foreign-overlap": "add an SDN-style SNAT for 10.20.30.0/24 out of vmbr0 to POSTROUTING (the sample host already masquerades 10.10.10.0/24 there)",
     "traffic": "simulate a burst of incoming connections on all rules",
     "nginx-stopped": "stop nginx (domains stop answering)",
@@ -484,6 +486,8 @@ server {
                 flt["FORWARD"] = ["-j PVEFW-FORWARD"] + [r for r in flt["FORWARD"] if r != "-j PVEFW-FORWARD"]
             elif name == "foreign-dnat":
                 nat["PREROUTING"].insert(0, "-p tcp -m tcp --dport 8443 -j DNAT --to-destination 10.10.10.99:443")
+            elif name in ("dhcp-port-busy", "rogue-dhcp"):
+                st.setdefault("dhcp", {})["port_busy" if name == "dhcp-port-busy" else "rogue"] = True
             elif name == "nat-foreign-overlap":
                 nat["POSTROUTING"].append("-s 10.20.30.0/24 -o vmbr0 -j SNAT --to-source 192.168.1.50")
             elif name == "traffic":
@@ -815,6 +819,11 @@ server {
         procs = "p" in (a[0] if a else "")
         lines = list(SS_LINES)
         lines += [("udp", "UNCONN", "0.0.0.0:%d" % self._wg_port(n), "") for n in st["wg"]["up"]]
+        d = st.get("dhcp", {})
+        lines += [("udp", "UNCONN", "0.0.0.0%%%s:67" % b, 'users:(("dnsmasq",pid=%d,fd=4))' % (4100 + i))
+                  for i, (b, u) in enumerate(sorted(d.get("units", {}).items())) if u.get("active")]
+        if d.get("port_busy"):
+            lines.append(("udp", "UNCONN", "0.0.0.0:67", 'users:(("dhcpd",pid=902,fd=7))'))
         if st["wg"].get("port_busy"):
             lines.append(("udp", "UNCONN", "0.0.0.0:51821", 'users:(("openvpn",pid=1777,fd=6))'))
         if st.get("nginx_active", True):
@@ -1121,6 +1130,8 @@ server {
         unit = a[a.index("-u") + 1] if "-u" in a else ""
         if unit.startswith("wg-quick@"):
             return 0, st["wg"].get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
+        if unit.startswith("pvegw-dhcp@"):
+            return 0, st.get("dhcp", {}).get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
         return 0, "-- No entries --", False
 
     def c_modprobe(self, st, a, data):
@@ -1166,6 +1177,10 @@ server {
         return 0, "", False
 
     def c_systemctl(self, st, a, data):
+        if a == ["daemon-reload"]:
+            return 0, "", False
+        if a[-1].startswith("pvegw-dhcp@"):
+            return self._dhcp_unit(st, a)
         if a[-1].startswith("dnsmasq@") and a[0] == "is-active" and not self._sdn(st)["dnsmasq"]:
             return 4, "inactive", False
         if a[-1].startswith("wg-quick@"):
@@ -1498,7 +1513,124 @@ server {
     def c_dnsmasq(self, st, a, data):
         if not self._sdn(st)["dnsmasq"]:
             return 127, "(command not found: dnsmasq)", False
+        if "--test" in a:
+            try:
+                conf = open(a[a.index("-C") + 1]).read()
+            except (OSError, IndexError, ValueError):
+                return 1, "dnsmasq: cannot read config file", False
+            for n, line in enumerate(conf.splitlines(), 1):
+                if line and not line.startswith("#") and not re.match(r"^[a-z-]+(=.*)?$", line):
+                    return 1, "dnsmasq: bad option at line %d of %s" % (n, a[a.index("-C") + 1]), False
+            return 0, "dnsmasq: syntax check OK.", False
         return 0, "Dnsmasq version 2.90  Copyright (c) 2000-2024 Simon Kelley", False
+
+    # ------------------------------------------------------------------ native DHCP (pvegw-dhcp@<bridge>)
+    def _dhcp_conf(self, bridge):
+        unit = open(self.path_for("/etc/systemd/system/pvegw-dhcp@.service")).read() \
+            if os.path.exists(self.path_for("/etc/systemd/system/pvegw-dhcp@.service")) else ""
+        m = re.search(r"dnsmasq -k -C (\S+)", unit)
+        path = m.group(1).replace("%i", bridge) if m else ""
+        return path, (open(path).read() if path and os.path.exists(path) else "")
+
+    def _dhcp_leases(self, st, bridge, conf):
+        """Running guests on the bridge (and one phone) get leases; reservations win, known-only skips the rest."""
+        opt = lambda k: [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith(k + "=")]
+        hosts = {}
+        for hp in opt("dhcp-hostsfile"):
+            for line in open(hp).read().splitlines() if os.path.exists(hp) else []:
+                f = line.split(",")
+                hosts[f[0]] = (f[1], f[2] if len(f) > 2 else "")
+        lf = self.path_for(opt("dhcp-leasefile")[0])
+        old = {}
+        for line in open(lf).read().splitlines() if os.path.exists(lf) else []:
+            f = line.split()
+            old[f[1]] = f[2]
+        ranges = [r.split(",")[:2] for r in opt("dhcp-range")]
+        pool = [str(ipaddress.IPv4Address(i)) for a, b in ranges
+                for i in range(int(ipaddress.IPv4Address(a)), int(ipaddress.IPv4Address(b)) + 1)]
+        known_only = "dhcp-ignore=tag:!known" in conf
+        clients = [(_mac(g["vmid"]) if g["type"] == "qemu" else "bc:24:11:00:01:%02x" % (g["vmid"] % 256), g["name"]) for g in GUESTS if g.get("bridge", "vmbr1") == bridge and g["status"] == "running"]
+        clients.append(("3a:1f:5c:7e:22:91", "android-5c7e"))
+        out, used, now = [], set(h[0] for h in hosts.values()), int(time.time())
+        for mac, name in clients:
+            if mac in hosts:
+                ip, hn = hosts[mac][0], hosts[mac][1] or name
+            elif known_only:
+                continue
+            else:
+                ip = old.get(mac) if old.get(mac) in pool and old.get(mac) not in used else \
+                    next((x for x in pool if x not in used and x not in old.values()), None)
+                hn = name
+            if not ip:
+                continue
+            used.add(ip)
+            out.append("%d %s %s %s 01:%s" % (now + 43200, mac, ip, hn, mac))
+        out.append("%d 52:54:00:aa:bb:cc %s old-laptop *" % (now - 3600, pool[-1] if pool else "0.0.0.0"))
+        os.makedirs(os.path.dirname(lf), exist_ok=True)
+        with open(lf, "w") as f:
+            f.write("\n".join(out) + "\n")
+
+    def _dhcp_unit(self, st, a):
+        d = st.setdefault("dhcp", {})
+        units, verb, bridge = d.setdefault("units", {}), a[0], a[-1].split("@", 1)[1]
+        u = units.setdefault(bridge, {"active": False, "enabled": False})
+        if verb == "is-active":
+            return (0, "active", False) if u["active"] else (3, "failed" if u.get("failed") else "inactive", False)
+        if verb == "is-enabled":
+            return (0, "enabled", False) if u["enabled"] else (1, "disabled", False)
+        if verb in ("enable", "disable"):
+            u["enabled"] = verb == "enable"
+            if "--now" in a:
+                u["active"] = verb == "enable"
+            return 0, "", True
+        if verb == "stop":
+            u["active"] = False
+            return 0, "", True
+        if verb == "reload":
+            if not u["active"]:
+                return 1, "Job for %s failed: the unit is not active." % a[-1], False
+            self._dhcp_leases(st, bridge, self._dhcp_conf(bridge)[1])
+            return 0, "", True
+        if verb in ("start", "restart"):
+            path, conf = self._dhcp_conf(bridge)
+            if not conf:
+                u.update(active=False, failed=True)
+                d.setdefault("journal", {})[bridge] = "dnsmasq: cannot read %s: No such file or directory" % path
+                return 1, "Job for %s failed because the control process exited with error code." % a[-1], True
+            if d.get("port_busy"):
+                u.update(active=False, failed=True)
+                d.setdefault("journal", {})[bridge] = ("dnsmasq: failed to bind DHCP server socket: Address already in use\n"
+                                                       "pvegw-dhcp@%s.service: Failed with result 'exit-code'." % bridge)
+                return 1, "Job for %s failed because the control process exited with error code." % a[-1], True
+            u.update(active=True, failed=False)
+            d.setdefault("journal", {})[bridge] = "dnsmasq: started, version 2.90 DNS disabled\ndnsmasq-dhcp: DHCP, IP range %s" % (
+                ", ".join(l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("dhcp-range=")))
+            self._dhcp_leases(st, bridge, conf)
+            return 0, "", True
+        return 1, "(mock) unsupported systemctl call", False
+
+    def c_dhcp_release(self, st, a, data):
+        if len(a) < 3:
+            return 1, "Usage: dhcp_release <interface> <addr> <MAC> [<client_id>]", False
+        _, conf = self._dhcp_conf(a[0])
+        lf = [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("dhcp-leasefile=")]
+        if lf and os.path.exists(self.path_for(lf[0])):
+            p = self.path_for(lf[0])
+            keep = [l for l in open(p).read().splitlines() if not (l.split()[1:3] == [a[2], a[1]])]
+            with open(p, "w") as f:
+                f.write("\n".join(keep) + "\n")
+        return 0, "", False
+
+    def dhcp_probe(self, bridge):
+        with self.lock:
+            st = self._load()
+        d, offers = st.get("dhcp", {}), []
+        if d.get("units", {}).get(bridge, {}).get("active"):
+            offers.append({"server": BRIDGE_IP if bridge == "vmbr1" else "10.20.30.1", "offer": "10.10.10.150"})
+        if d.get("rogue") and bridge == "vmbr1":
+            offers.append({"server": "10.10.10.254", "offer": "10.10.10.199"})
+        time.sleep(0.3)
+        return offers
 
     def c_ip6tables(self, st, a, data):
         return self.c_iptables(st, ["-t", "filter6"] + (a[2:] if a[:2] == ["-t", "filter"] else a), data)

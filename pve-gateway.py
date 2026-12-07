@@ -29,13 +29,17 @@ import io
 import ipaddress
 import json
 import os
+import random
 import re
 import secrets
+import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
@@ -46,7 +50,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.18.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.19.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -75,6 +79,8 @@ DEFAULTS = {
     "rules": [],
     # Outbound NAT: guests' networks reach the internet with the host's address (masquerade / SNAT)
     "nat": [],
+    # Native DHCP: one dnsmasq per bridge (pvegw-dhcp@<bridge>), with reservations
+    "dhcp": {"networks": []},
     # Domains: nginx reverse proxy (+ optional Let's Encrypt via certbot).
     "domains": [],
     "wildcards": [],  # wildcard certificates via DNS-01 (credentials in <config dir>/dns/<id>.ini)
@@ -182,6 +188,14 @@ def normalize_config(raw):
         except (ApiError, ValueError) as e:
             log("skipping invalid NAT rule %r: %s" % (n.get("name") or n.get("source") if isinstance(n, dict) else n, e), "warn")
     cfg["nat"] = nat
+    dhcp = {"networks": []}
+    for n in (cfg.get("dhcp") or {}).get("networks", []) if isinstance(cfg.get("dhcp"), dict) else []:
+        try:
+            dhcp["networks"].append(validate_dhcp_net(n, dhcp["networks"], cfg, n.get("id") if isinstance(n, dict) else None,
+                                                      checks=False))
+        except (ApiError, ValueError) as e:
+            log("skipping invalid DHCP network %r: %s" % (n.get("bridge") if isinstance(n, dict) else n, e), "warn")
+    cfg["dhcp"] = dhcp
     wildcards = []
     for w in cfg.get("wildcards", []):
         try:
@@ -2445,6 +2459,7 @@ def checks():
             for h in wg_health(t):
                 add("WireGuard %s: %s" % (t["name"], h["name"]), h["status"], h["detail"])
     nat_checks(add, cfg)
+    dhcp_checks(add, cfg)
     sdn_checks(add)
     bks = list_backups()
     if bks:
@@ -2598,6 +2613,14 @@ def sections():
         {"title": "Config " + conf_file(), "text": json.dumps(safe_cfg, indent=2)},
         {"title": "wg show (keys hidden)", "text": re.sub(r"(private key|preshared key): \S+", r"\1: (hidden)",
                                                            sh(["wg", "show"])[1]) if cfg["wireguard"]["tunnels"] else "(no tunnels)"},
+    ] + [x for n in cfg["dhcp"]["networks"] for x in (
+        {"title": "DHCP %s: %s" % (n["bridge"], dhcp_conf_path(n["bridge"])), "text": _read(dhcp_conf_path(n["bridge"])) or "(not written)"},
+        {"title": "DHCP %s: reservations and leases" % n["bridge"], "text": "# %s\n%s\n# %s\n%s" % (
+            dhcp_hosts_path(n["bridge"]), _read(dhcp_hosts_path(n["bridge"])) or "(none)", dhcp_lease_path(n["bridge"]),
+            _read(host_path(dhcp_lease_path(n["bridge"]))) or "(none)")},
+        {"title": "DHCP %s: journalctl -u %s" % (n["bridge"], dhcp_unit(n["bridge"])), "text": dhcp_journal(n["bridge"], 40) or "(empty)"},
+    )] + ([{"title": "UDP port 67 (DHCP servers on this host)", "text": sh(["ss", "-Hlunp", "sport", "=", ":67"])[1]}]
+          if cfg["dhcp"]["networks"] else []) + [
         {"title": "Proxmox SDN (zones, VNets, subnets, IPAM, DNS plugins without keys)",
          "text": json.dumps(sdn_state(fresh=True), indent=1)},
         {"title": "/etc/network/interfaces.d/sdn", "text": _read(MOCK.path_for("/etc/network/interfaces.d/sdn") if MOCK else
@@ -3327,8 +3350,10 @@ def fw_safety(cfg):
     if f.get("allow_ping"):
         rules.append(("ACCEPT", "icmp", [], "", "ping"))
     rules = [r + ("",) for r in rules]
-    if f.get("enabled"):  # guests on SDN VNets ask the host's dnsmasq for an address
+    if f.get("enabled"):  # guests on SDN VNets / native DHCP bridges ask the host's dnsmasq for an address
         rules += [("ACCEPT", "udp", ["67"], "", "safety: DHCP on %s" % v, v) for v in sdn_dhcp_vnets()]
+        rules += [("ACCEPT", "udp", ["67"], "", "safety: DHCP on %s" % n["bridge"], n["bridge"])
+                  for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
     return rules
 
 
@@ -4586,6 +4611,570 @@ def sdn_info():
     return s
 
 
+# --------------------------------------------------------------------------- dhcp (native, per bridge)
+# DHCP for guests on an ordinary Linux bridge, without SDN: one dnsmasq per bridge (systemd pvegw-dhcp@<bridge>),
+# DHCP only (port=0: no DNS), bound to that bridge. Its config and reservations live in <config dir>/dhcp/, its
+# leases in /var/lib/pve-gateway/dhcp/. The names never clash with Proxmox SDN's dnsmasq@<zone> or dnsmasq.service.
+# Changing only reservations rewrites the hosts file and reloads the instance (SIGHUP) - no restart.
+
+DHCP_UNIT_PATH = "/etc/systemd/system/pvegw-dhcp@.service"
+DHCP_LEASE_DIR = "/var/lib/pve-gateway/dhcp"
+DHCP_MARK = "# pve-gateway managed DHCP "
+MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+DHCP_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+LEASE_RE = re.compile(r"^(?:infinite|\d{1,6}[mhd])$")
+DHCP_SEEN_DAYS = 30
+
+
+def host_path(p):
+    return MOCK.path_for(p) if MOCK else p
+
+
+def dhcp_unit(bridge):
+    return "pvegw-dhcp@%s" % bridge
+
+
+def dhcp_conf_path(bridge):
+    return os.path.join(CONF_DIR, "dhcp", bridge + ".conf")
+
+
+def dhcp_hosts_path(bridge):
+    return os.path.join(CONF_DIR, "dhcp", bridge + ".hosts")
+
+
+def dhcp_lease_path(bridge):
+    return os.path.join(DHCP_LEASE_DIR, bridge + ".leases")
+
+
+def dhcp_unit_text():
+    return """# Generated by pve-gateway - native DHCP, one instance per bridge (pvegw-dhcp@<bridge>)
+[Unit]
+Description=pve-gateway DHCP on %%i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/dnsmasq --test -C %s/dhcp/%%i.conf
+ExecStart=/usr/sbin/dnsmasq -k -C %s/dhcp/%%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""" % (CONF_DIR, CONF_DIR)
+
+
+def _ip(v, what):
+    try:
+        return ipaddress.IPv4Address(str(v).strip())
+    except ValueError:
+        raise ApiError("%s must be an IPv4 address" % what)
+
+
+def host_resolvers():
+    """The host's own DNS servers (resolv.conf, loopback skipped): the default DNS for DHCP clients."""
+    res = []
+    for line in (_read(host_path("/etc/resolv.conf")) or "").splitlines():
+        m = re.match(r"^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)\s*$", line)
+        if m and not ipaddress.IPv4Address(m.group(1)).is_loopback:
+            res.append(m.group(1))
+    return res[:3] or ["1.1.1.1", "9.9.9.9"]
+
+
+def bridge_networks(bridge):
+    return [x for x in host_networks() if x["iface"] == bridge]
+
+
+def _excl(v, subnet):
+    """Exclusions: one IP or a-b per item -> normalised strings inside the subnet."""
+    out = []
+    for item in _as_list(v):
+        item = str(item).strip()
+        if not item:
+            continue
+        a, _, b = item.partition("-")
+        lo, hi = _ip(a, "exclusion %s" % item), _ip(b or a, "exclusion %s" % item)
+        if hi < lo or lo not in subnet or hi not in subnet:
+            raise ApiError("exclusion %s must be an address or a range a-b inside %s" % (item, subnet))
+        out.append(str(lo) if lo == hi else "%s-%s" % (lo, hi))
+    return out[:64]
+
+
+def dhcp_ranges(n):
+    """The pool minus exclusions -> [(first, last)] (dnsmasq gets one dhcp-range per piece)."""
+    skip = []
+    for e in n["exclusions"]:
+        a, _, b = e.partition("-")
+        skip.append((int(ipaddress.IPv4Address(a)), int(ipaddress.IPv4Address(b or a))))
+    pieces, cur = [], int(ipaddress.IPv4Address(n["start"]))
+    end = int(ipaddress.IPv4Address(n["end"]))
+    for a, b in sorted(skip):
+        if b < cur or a > end:
+            continue
+        if a > cur:
+            pieces.append((cur, a - 1))
+        cur = max(cur, b + 1)
+    if cur <= end:
+        pieces.append((cur, end))
+    return [(str(ipaddress.IPv4Address(a)), str(ipaddress.IPv4Address(b))) for a, b in pieces]
+
+
+def validate_dhcp_res(data, net, others, rid=None, checks=True):
+    """A reservation: this MAC always gets this IP (and hostname)."""
+    if not isinstance(data, dict):
+        raise ApiError("reservation must be an object")
+    r = {"id": rid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", r["id"]):
+        raise ApiError("invalid id")
+    r["mac"] = str(data.get("mac", "")).strip().lower().replace("-", ":")
+    if not MAC_RE.match(r["mac"]):
+        raise ApiError("MAC address must look like bc:24:11:12:34:56")
+    if int(r["mac"][:2], 16) & 1:
+        raise ApiError("%s is a multicast MAC address, not a network card" % r["mac"])
+    ip = _ip(data.get("ip", ""), "IP address")
+    subnet = ipaddress.IPv4Network(net["subnet"])
+    if ip not in subnet or ip in (subnet.network_address, subnet.broadcast_address):
+        raise ApiError("%s is not a usable address in %s" % (ip, subnet))
+    r["ip"] = str(ip)
+    r["hostname"] = str(data.get("hostname", "") or "").strip().lower()
+    if r["hostname"] and not DHCP_HOST_RE.match(r["hostname"]):
+        raise ApiError("hostname: letters, digits and - only (one label, max 63), e.g. web-01")
+    r["name"] = str(data.get("name", "") or "").strip()
+    if not NAME_RE.match(r["name"]):
+        raise ApiError("name: max 40 chars, letters/digits/space/_.:/@+- only")
+    vmid = str(data.get("vmid", "") or "").strip()
+    if vmid and not re.match(r"^\d{3,9}$", vmid):
+        raise ApiError("VM / CT ID must be a number like 100")
+    r["vmid"] = int(vmid) if vmid else None
+    r["nic"] = str(data.get("nic", "") or "").strip()
+    if r["nic"] and not re.match(r"^net\d{1,2}$", r["nic"]):
+        raise ApiError("network device must look like net0")
+    if not checks:
+        return r
+    if r["ip"] == net["gateway"]:
+        raise ApiError("%s is the gateway address" % r["ip"])
+    for x in bridge_networks(net["bridge"]):
+        if x["ip"] == r["ip"]:
+            raise ApiError("%s is the address of %s itself" % (r["ip"], net["bridge"]))
+    for o in others:
+        who = o["name"] or o["hostname"] or o["mac"]
+        if o["ip"] == r["ip"]:
+            raise ApiError("%s is already reserved for %s" % (r["ip"], who))
+        if o["mac"] == r["mac"]:
+            raise ApiError("MAC %s already has a reservation (%s, %s)" % (r["mac"], o["ip"], who))
+        if r["hostname"] and o["hostname"] == r["hostname"]:
+            raise ApiError("hostname %s is already used by %s" % (r["hostname"], o["ip"]))
+    return r
+
+
+def validate_dhcp_net(data, others, cfg, nid=None, checks=True, reservations=None):
+    """A DHCP network on one bridge. checks=False (loading the config) only normalises. reservations: the list to
+    keep (edits of the network itself don't send them)."""
+    if not isinstance(data, dict):
+        raise ApiError("DHCP network must be an object")
+    n = {"id": nid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", n["id"]):
+        raise ApiError("invalid id")
+    n["bridge"] = str(data.get("bridge", "") or "").strip()
+    if not IFACE_RE.match(n["bridge"]):
+        raise ApiError("choose the bridge the guests are on, e.g. vmbr1")
+    n["enabled"] = bool(data.get("enabled", True))
+    n["comment"] = " ".join(str(data.get("comment", "") or "").split())[:120]
+    start, end = _ip(data.get("start", ""), "range start"), _ip(data.get("end", ""), "range end")
+    if end < start:
+        raise ApiError("the range must go from the lower to the higher address")
+    if int(end) - int(start) > 65535:
+        raise ApiError("the range is too large (max 65536 addresses)")
+    nets = bridge_networks(n["bridge"]) if checks else []
+    if checks:
+        if n["bridge"] not in list_ifaces():
+            raise ApiError("interface %s does not exist on this host" % n["bridge"])
+        if not nets:
+            raise ApiError("bridge %s has no IPv4 address - give it one in Proxmox (System > Network) first" % n["bridge"])
+        hit = [x for x in nets if start in ipaddress.IPv4Network(x["network"])]
+        if not hit:
+            raise ApiError("the range %s-%s is not inside a subnet of %s (%s)" % (
+                start, end, n["bridge"], ", ".join(x["cidr"] for x in nets)))
+        subnet = ipaddress.IPv4Network(hit[0]["network"])
+    else:
+        try:
+            subnet = ipaddress.IPv4Network(str(data.get("subnet", "")), strict=False)
+        except ValueError:
+            raise ApiError("invalid subnet")
+    if start not in subnet or end not in subnet:
+        raise ApiError("the range %s-%s is not inside %s" % (start, end, subnet))
+    if subnet.prefixlen > 30:
+        raise ApiError("subnet %s is too small for DHCP" % subnet)
+    n["subnet"], n["start"], n["end"] = str(subnet), str(start), str(end)
+    n["exclusions"] = _excl(data.get("exclusions", []), subnet)
+    if start == subnet.network_address or end == subnet.broadcast_address:
+        raise ApiError("the range includes the network or broadcast address of %s" % subnet)
+    gw = str(data.get("gateway", "") or "").strip()
+    if gw:
+        if _ip(gw, "gateway") not in subnet:
+            raise ApiError("gateway %s is not in %s" % (gw, subnet))
+        n["gateway"] = str(_ip(gw, "gateway"))
+    else:  # default: the bridge's own address (guests route through this host)
+        own = [x["ip"] for x in nets if ipaddress.IPv4Address(x["ip"]) in subnet]
+        n["gateway"] = own[0] if own else ""
+    dns = [str(_ip(x, "DNS server %s" % x)) for x in _as_list(data.get("dns", [])) if str(x).strip()]
+    n["dns"] = dns[:4] if dns or not checks else host_resolvers()
+    n["lease_time"] = str(data.get("lease_time", "12h") or "12h").strip().lower()
+    if not LEASE_RE.match(n["lease_time"]) or n["lease_time"] in ("0m", "1m", "0h", "0d"):
+        raise ApiError("lease time like 30m, 12h, 7d or infinite (at least 2m)")
+    n["domain"] = str(data.get("domain", "") or "").strip().lower().rstrip(".")
+    if n["domain"] and not HOSTNAME_RE.match(n["domain"]):
+        raise ApiError("invalid domain name %s" % n["domain"])
+    n["known_only"] = bool(data.get("known_only", False))
+    n["allow_wan"] = bool(data.get("allow_wan", False))
+    if checks:  # addresses the pool must not hand out
+        pool = dhcp_ranges(n)
+        taken = [(x["ip"], "the address of %s" % n["bridge"]) for x in nets] + ([(n["gateway"], "the gateway")] if n["gateway"] else [])
+        for ip, what in taken:
+            if any(ipaddress.IPv4Address(a) <= ipaddress.IPv4Address(ip) <= ipaddress.IPv4Address(b) for a, b in pool):
+                raise ApiError("the range includes %s, %s - start after it or add it to the exclusions" % (ip, what))
+        if not pool:
+            raise ApiError("the exclusions leave no address in the range")
+        wan = {x["iface"] for x in host_networks() if x["wan"]}
+        if n["enabled"] and n["bridge"] in wan and not n["allow_wan"]:
+            raise ApiError("%s is the WAN interface (default route) - DHCP there would answer the provider's network; "
+                           "tick \"Allow on the WAN interface\" only if you are sure" % n["bridge"])
+        if n["bridge"] in sdn_dhcp_vnets():
+            raise ApiError("%s is an SDN VNet with Proxmox DHCP - manage its DHCP on the SDN part of this tab" % n["bridge"])
+        for o in others:
+            if o["bridge"] == n["bridge"]:
+                raise ApiError("%s already has a DHCP network (%s-%s) - edit that one" % (n["bridge"], o["start"], o["end"]))
+        if n["enabled"]:
+            busy = dhcp_port_conflicts(n["bridge"])
+            if busy:
+                raise ApiError(busy[0])
+    res = []
+    for r in (reservations if reservations is not None else data.get("reservations", [])) or []:
+        try:
+            res.append(validate_dhcp_res(r, n, res, r.get("id") if isinstance(r, dict) else None, checks=checks))
+        except ApiError as e:
+            if checks:
+                raise ApiError("reservation %s: %s - move or delete it first" % (
+                    (r.get("ip") if isinstance(r, dict) else r), e))
+            log("skipping invalid DHCP reservation %r on %s: %s" % (r, n["bridge"], e), "warn")
+    n["reservations"] = res
+    return n
+
+
+def build_dnsmasq(n, hosts_path=None):
+    lines = [DHCP_MARK + n["id"], "# Generated by pve-gateway %s - managed on the Network tab; changes here are overwritten."
+             % VERSION, "port=0", "interface=%s" % n["bridge"], "bind-interfaces", "except-interface=lo",
+             "no-resolv", "no-hosts", "dhcp-authoritative"]
+    mask = str(ipaddress.IPv4Network(n["subnet"]).netmask)
+    for a, b in dhcp_ranges(n):
+        lines.append("dhcp-range=%s,%s,%s,%s" % (a, b, mask, n["lease_time"]))
+    lines.append("dhcp-option=option:router,%s" % n["gateway"] if n["gateway"] else "dhcp-option=option:router")
+    if n["dns"]:
+        lines.append("dhcp-option=option:dns-server,%s" % ",".join(n["dns"]))
+    if n["domain"]:
+        lines += ["dhcp-option=option:domain-name,%s" % n["domain"], "domain=%s" % n["domain"]]
+    if n["known_only"]:
+        lines.append("dhcp-ignore=tag:!known")  # only MACs with a reservation get an address
+    lines += ["dhcp-hostsfile=%s" % (hosts_path or dhcp_hosts_path(n["bridge"])),
+              "dhcp-leasefile=%s" % dhcp_lease_path(n["bridge"]), "pid-file=/run/pvegw-dhcp-%s.pid" % n["bridge"],
+              "log-facility=-"]  # stderr -> the journal of pvegw-dhcp@<bridge>
+    return "\n".join(lines) + "\n"
+
+
+def build_hosts(n):
+    return "".join("%s,%s%s\n" % (r["mac"], r["ip"], "," + r["hostname"] if r["hostname"] else "")
+                   for r in n["reservations"])
+
+
+def dhcp_unit_state(bridge):
+    rc, out = sh(["systemctl", "is-active", dhcp_unit(bridge)])
+    lines = out.strip().splitlines()
+    st = lines[-1].strip() if lines and not lines[-1].startswith("(") else ("active" if rc == 0 else "inactive")
+    for _ in range(10):  # a restart: wait until it settled
+        if st not in ("activating", "deactivating", "reloading"):
+            break
+        time.sleep(0.5)
+        rc, out = sh(["systemctl", "is-active", dhcp_unit(bridge)])
+        st = out.strip().splitlines()[-1].strip() if out.strip() else "inactive"
+    return st
+
+
+def dhcp_journal(bridge, n=8):
+    rc, out = sh(["journalctl", "-u", dhcp_unit(bridge), "-n", str(n), "--no-pager", "-o", "cat"])
+    return out.strip() if rc == 0 else ""
+
+
+def dnsmasq_present():
+    return sh(["dnsmasq", "--version"])[0] == 0
+
+
+DNSMASQ_MISSING = ("dnsmasq is not installed - click Install dnsmasq on the Network tab "
+                   "(or run: apt install dnsmasq && systemctl disable --now dnsmasq)")
+
+
+def dhcp_port_users():
+    """Who listens on UDP 67: [{"dev": bound interface or "", "addr", "proc"}]."""
+    rc, out = sh(["ss", "-Hlunp", "sport", "=", ":67"])
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.search(r"\s(\S+?)(?:%(\S+?))?:67\s", " " + line + " ")
+        if not m:
+            continue
+        p = re.search(r'users:\(\("([^"]+)"', line)
+        res.append({"addr": m.group(1), "dev": m.group(2) or "", "proc": p.group(1) if p else "?"})
+    return res
+
+
+def dhcp_port_conflicts(bridge):
+    """Messages for other DHCP servers on this host that would collide with ours on bridge."""
+    ours = dhcp_unit_state(bridge) == "active"
+    out = []
+    for u in dhcp_port_users():
+        if not u["dev"] and u["addr"] in ("0.0.0.0", "*"):
+            out.append("%s listens on UDP port 67 on all interfaces - stop it (systemctl disable --now %s) or bind it to "
+                       "one interface first" % (u["proc"], u["proc"]))
+        elif u["dev"] == bridge and not (ours and u["proc"] == "dnsmasq"):
+            out.append("%s already serves DHCP on %s - stop it first" % (u["proc"], bridge))
+    return out
+
+
+def _test_dhcp(cfg):
+    nets = [n for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
+    if not nets or DRY_RUN:
+        return None
+    if not dnsmasq_present():
+        return DNSMASQ_MISSING
+    d = tempfile.mkdtemp(prefix="pvegw-dhcp-")
+    try:
+        for n in nets:
+            hp, cp = os.path.join(d, "h"), os.path.join(d, "c")
+            atomic_write(hp, build_hosts(n), 0o600)
+            atomic_write(cp, build_dnsmasq(n, hp), 0o600)
+            rc, out = run(["dnsmasq", "--test", "-C", cp], check_only=True)
+            if rc != 0:
+                return "dnsmasq --test (%s): %s" % (n["bridge"], out[-300:])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
+def _dhcp_unit_file():
+    """Install / update the template unit (daemon-reload only when it changed)."""
+    p = host_path(DHCP_UNIT_PATH)
+    if _read(p) != dhcp_unit_text():
+        atomic_write(p, dhcp_unit_text(), 0o644)
+        run(["systemctl", "daemon-reload"])
+
+
+def apply_dhcp(new, old=None, user="system", what="config change"):
+    """Bring every bridge's DHCP instance to the config. Unchanged running instances are left alone; reservations
+    only -> reload (SIGHUP). Returns error or None."""
+    nb = {n["bridge"]: n for n in new.get("dhcp", {}).get("networks", [])}
+    ob = {n["bridge"]: n for n in ((old or {}).get("dhcp") or {}).get("networks", [])}
+    on = {b: n for b, n in nb.items() if n["enabled"]}
+    if DRY_RUN:
+        for b, n in on.items():
+            log("[dry-run] would write %s:\n%s" % (dhcp_conf_path(b), build_dnsmasq(n).rstrip()))
+        return None
+    errs = []
+    if on:
+        if not dnsmasq_present():
+            return DNSMASQ_MISSING
+        _dhcp_unit_file()
+        os.makedirs(host_path(DHCP_LEASE_DIR), mode=0o755, exist_ok=True)
+    gone = [b for b in set(ob) | set(nb) if b not in on]
+    if old is None:  # startup: also stop instances whose bridge was removed from the config while we were down
+        d = os.path.join(CONF_DIR, "dhcp")
+        gone += [f[:-5] for f in (os.listdir(d) if os.path.isdir(d) else []) if f.endswith(".conf") and f[:-5] not in on]
+    for b in sorted(set(gone)):
+        if os.path.exists(dhcp_conf_path(b)) or dhcp_unit_state(b) in ("active", "failed"):
+            run(["systemctl", "disable", "--now", dhcp_unit(b)])
+            for p in (dhcp_conf_path(b), dhcp_hosts_path(b)):
+                if os.path.exists(p):
+                    os.remove(p)
+            log("%s: stopped DHCP on %s (%s); its lease file is kept" % (user, b, what))
+    for b, n in sorted(on.items()):
+        conf, hosts = build_dnsmasq(n), build_hosts(n)
+        cur_conf, cur_hosts = _read(dhcp_conf_path(b)), _read(dhcp_hosts_path(b))
+        state = dhcp_unit_state(b)
+        if conf == cur_conf and hosts == cur_hosts and state == "active":
+            continue
+        atomic_write(dhcp_hosts_path(b), hosts, 0o644, 0o700)
+        atomic_write(dhcp_conf_path(b), conf, 0o644, 0o700)
+        if conf == cur_conf and state == "active":
+            rc, out = run(["systemctl", "reload", dhcp_unit(b)])
+            action = "reloaded reservations"
+        else:
+            rc, out = run(["systemctl", "restart", dhcp_unit(b)])
+            action = "started" if state != "active" else "restarted"
+            if rc == 0:
+                run(["systemctl", "enable", dhcp_unit(b)])
+        state = dhcp_unit_state(b) if rc == 0 else "failed"
+        if state != "active":
+            j = dhcp_journal(b)
+            why = out.strip()[-200:] or state
+            errs.append("DHCP on %s did not start (%s): %s" % (b, why, j.splitlines()[-1]) if j else
+                        "DHCP on %s did not start (%s)" % (b, why))
+            continue
+        log("%s: DHCP on %s %s (%s)" % (user, b, action, what))
+    return "; ".join(errs) or None
+
+
+def dhcp_leases(n):
+    """Current lease file of a bridge: [{ip, mac, hostname, expires, state}]."""
+    res, now = [], time.time()
+    for line in (_read(host_path(dhcp_lease_path(n["bridge"]))) or "").splitlines():
+        f = line.split()
+        if len(f) < 4 or not f[0].isdigit() or not MAC_RE.match(f[1].lower()):
+            continue
+        exp = int(f[0])
+        res.append({"ip": f[2], "mac": f[1].lower(), "hostname": "" if f[3] == "*" else f[3], "expires": exp,
+                    "state": "active" if exp == 0 or exp > now else "expired"})
+    return res
+
+
+def dhcp_seen(n, leases):
+    """Leases seen before that are gone now (expired / released), kept for DHCP_SEEN_DAYS so they can still be
+    turned into reservations. -> [{ip, mac, hostname, last, state: "expired"}]"""
+    p = os.path.join(CONF_DIR, "dhcp", n["bridge"] + ".seen.json")
+    try:
+        with open(p) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    now, before = int(time.time()), json.dumps(seen, sort_keys=True)
+    for l in leases:
+        if l["state"] == "active":
+            seen[l["mac"]] = {"ip": l["ip"], "hostname": l["hostname"], "last": now}
+    seen = dict(sorted(((m, x) for m, x in seen.items() if now - x.get("last", 0) < DHCP_SEEN_DAYS * 86400),
+                       key=lambda kv: -kv[1]["last"])[:500])
+    if json.dumps(seen, sort_keys=True) != before:
+        try:
+            atomic_write(p, json.dumps(seen), 0o600, 0o700)
+        except OSError:
+            pass
+    active = {l["mac"] for l in leases if l["state"] == "active"}
+    return [dict(x, mac=m, state="expired") for m, x in seen.items() if m not in active]
+
+
+def dhcp_release(n, ip, mac):
+    """End a lease on the server. The client keeps using the address until it renews - this only frees it here."""
+    if not any(l["ip"] == ip and l["mac"] == mac for l in dhcp_leases(n)):
+        raise ApiError("no lease for %s (%s) on %s" % (ip, mac, n["bridge"]), 404)
+    rc, out = run(["dhcp_release", n["bridge"], ip, mac])
+    if rc == 127:  # no dnsmasq-utils: stop, drop the line, start
+        run(["systemctl", "stop", dhcp_unit(n["bridge"])])
+        p = host_path(dhcp_lease_path(n["bridge"]))
+        keep = [l for l in (_read(p) or "").splitlines(True) if not (len(l.split()) > 2 and l.split()[1].lower() == mac
+                                                                      and l.split()[2] == ip)]
+        atomic_write(p, "".join(keep), 0o644)
+        rc, out = run(["systemctl", "start", dhcp_unit(n["bridge"])])
+    if rc != 0:
+        raise ApiError("cannot release the lease: %s" % out[-200:], 500)
+
+
+def _dhcp_discover(xid, mac):
+    pkt = struct.pack("!BBBBIHH4s4s4s4s16s64s128s", 1, 1, 6, 0, xid, 0, 0x8000, b"\0" * 4, b"\0" * 4, b"\0" * 4,
+                      b"\0" * 4, mac + b"\0" * 10, b"\0" * 64, b"\0" * 128)
+    return pkt + b"\x63\x82\x53\x63" + b"\x35\x01\x01" + b"\x37\x03\x01\x03\x06" + b"\xff"
+
+
+def _dhcp_options(data):
+    opts, i = {}, 240
+    while i < len(data):
+        code = data[i]
+        if code == 255:
+            break
+        if code == 0:
+            i += 1
+            continue
+        ln = data[i + 1] if i + 1 < len(data) else 0
+        opts[code] = data[i + 2:i + 2 + ln]
+        i += 2 + ln
+    return opts
+
+
+def dhcp_probe(bridge, timeout=3.0):
+    """Send one DHCPDISCOVER on bridge (random MAC) and collect the offers: shows every DHCP server on that network,
+    ours included. Run only when the admin asks for it. -> [{"server", "offer"}]"""
+    if MOCK:
+        return MOCK.dhcp_probe(bridge)
+    xid, mac = random.getrandbits(32), bytes([0x02] + [random.getrandbits(8) for _ in range(5)])
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.setsockopt(socket.SOL_SOCKET, 25, bridge.encode() + b"\0")  # SO_BINDTODEVICE
+        s.bind(("0.0.0.0", 68))
+        s.sendto(_dhcp_discover(xid, mac), ("255.255.255.255", 67))
+        found, end = {}, time.time() + timeout
+        while time.time() < end:
+            s.settimeout(max(0.05, end - time.time()))
+            try:
+                data, addr = s.recvfrom(4096)
+            except socket.timeout:
+                break
+            if len(data) < 240 or data[0] != 2 or struct.unpack("!I", data[4:8])[0] != xid:
+                continue
+            opts = _dhcp_options(data)
+            sid = socket.inet_ntoa(opts[54]) if len(opts.get(54, b"")) == 4 else addr[0]
+            found[sid] = {"server": sid, "offer": socket.inet_ntoa(data[16:20])}
+        return list(found.values())
+    except OSError as e:
+        raise ApiError("cannot probe on %s: %s (port 68 in use by a DHCP client on this host?)" % (bridge, e), 500)
+    finally:
+        s.close()
+
+
+def dhcp_status(cfg):
+    """GET /api/dhcp: per network its instance state, leases (with guests mapped by MAC) and seen-before leases."""
+    nics = {x["mac"]: x for x in guest_nics()}
+    out = {}
+    for n in cfg["dhcp"]["networks"]:
+        leases = dhcp_leases(n)
+        st = dhcp_unit_state(n["bridge"]) if n["enabled"] else "off"
+        items = leases + dhcp_seen(n, leases)
+        for x in items:
+            g = nics.get(x["mac"])
+            if g:
+                x["guest"] = {"vmid": g["vmid"], "name": g["name"], "nic": g["nic"], "bridge": g["bridge"]}
+        size = sum(int(ipaddress.IPv4Address(b)) - int(ipaddress.IPv4Address(a)) + 1 for a, b in dhcp_ranges(n))
+        used = sum(1 for l in leases if l["state"] == "active" and any(
+            ipaddress.IPv4Address(a) <= ipaddress.IPv4Address(l["ip"]) <= ipaddress.IPv4Address(b) for a, b in dhcp_ranges(n)))
+        out[n["id"]] = {"state": st, "leases": items, "pool": size, "used": used,
+                        "journal": dhcp_journal(n["bridge"]) if st not in ("active", "off") else ""}
+    return out
+
+
+def dhcp_checks(add, cfg):
+    nets = [n for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
+    if not nets:
+        return
+    if not dnsmasq_present():
+        add("native DHCP: dnsmasq", "fail", DNSMASQ_MISSING)
+        return
+    stat = dhcp_status(cfg)
+    for n in nets:
+        name, s = "DHCP on %s" % n["bridge"], stat[n["id"]]
+        if s["state"] != "active":
+            add(name, "fail", "the instance is %s - see Debug > DHCP %s; journal: %s" % (
+                s["state"], n["bridge"], (s["journal"].splitlines() or ["(empty)"])[-1]))
+        elif not any(ipaddress.IPv4Address(x["ip"]) in ipaddress.IPv4Network(n["subnet"]) for x in bridge_networks(n["bridge"])):
+            add(name, "fail", "%s no longer has an address in %s - guests get a gateway that does not answer" % (n["bridge"], n["subnet"]))
+        else:
+            full = s["used"] >= s["pool"] * 0.9
+            add(name, "warn" if full else "ok", (
+                "%s-%s, %d of %d addresses leased, %d reservation(s) - the pool is almost full, make the range larger" if full
+                else "%s-%s, %d of %d addresses leased, %d reservation(s)") % (
+                n["start"], n["end"], s["used"], s["pool"], len(n["reservations"])))
+        for msg in dhcp_port_conflicts(n["bridge"]):
+            add(name + ": other DHCP server", "fail", msg)
+        if not n["dns"]:
+            add(name + ": DNS", "warn", "no DNS server for clients - edit the network and add one")
+
+
 # --------------------------------------------------------------------------- updates
 
 UPDATE = {"latest": None, "changes": [], "checked": None, "error": None, "running": False, "started": None}
@@ -4708,6 +5297,7 @@ BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "pre-change": 20, "u
 BACKUP_PARTS = {
     "rules": ("Port rules", ["rules", "forward_accept"]),
     "nat": ("Outbound NAT", ["nat"]),
+    "dhcp": ("Native DHCP (settings and reservations)", ["dhcp"]),
     "domains": ("Domains and wildcard certificates", ["domains", "wildcards", "acme_email", "nginx_ipv6", "nginx_http2",
                                                         "nginx_server_tokens", "nginx_session_tickets"]),
     "monitoring": ("Health checks and alerts", ["monitors", "alerts"]),
@@ -4792,7 +5382,8 @@ def make_backup(cfg, secrets=True, certs=False, reason="manual"):
 
 
 def backup_counts(cfg):
-    return {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "domains": len(cfg["domains"]), "wildcards": len(cfg["wildcards"]),
+    return {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "dhcp": len(cfg["dhcp"]["networks"]),
+            "reservations": sum(len(n["reservations"]) for n in cfg["dhcp"]["networks"]), "domains": len(cfg["domains"]), "wildcards": len(cfg["wildcards"]),
             "monitors": len(cfg["monitors"]), "firewall_rules": len(cfg["firewall"]["rules"]),
             "tunnels": len(cfg["wireguard"]["tunnels"]),
             "peers": sum(len(t["peers"]) for t in cfg["wireguard"]["tunnels"])}
@@ -4868,7 +5459,8 @@ def backup_info(name):
     cfg = normalize_config(raw)
     parts = {}
     for key, (label, _) in BACKUP_PARTS.items():
-        n = {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "domains": len(cfg["domains"]) + len(cfg["wildcards"]),
+        n = {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]),
+             "dhcp": sum(len(x["reservations"]) for x in cfg["dhcp"]["networks"]) + len(cfg["dhcp"]["networks"]), "domains": len(cfg["domains"]) + len(cfg["wildcards"]),
              "monitoring": len(cfg["monitors"]), "firewall": len(cfg["firewall"]["rules"]),
              "vpn": len(cfg["wireguard"]["tunnels"])}.get(key)
         parts[key] = {"label": label, "count": n}
@@ -5126,7 +5718,7 @@ def _brief(v, key=""):
 
 
 def _item_label(x):
-    for k in ("name", "domain", "zone", "ext_port", "bridge", "source"):
+    for k in ("name", "bridge", "domain", "zone", "ext_port", "source", "hostname", "ip"):
         if x.get(k):
             return str(x[k])
     return str(x.get("id", "?"))
@@ -5232,6 +5824,19 @@ def _wg_artifact(o, n):
     return "\n".join(out)
 
 
+def _dhcp_artifact(o, n):
+    ob = {x["id"]: x for x in o["dhcp"]["networks"]}
+    out = []
+    for x in n["dhcp"]["networks"]:
+        if ob.get(x["id"]) != x:
+            out.append("# %s\n%s# %s\n%s" % (dhcp_conf_path(x["bridge"]), build_dnsmasq(x) if x["enabled"] else "(disabled - instance stopped)\n",
+                                             dhcp_hosts_path(x["bridge"]), build_hosts(x) or "(no reservations)\n"))
+    gone = [x["bridge"] for x in o["dhcp"]["networks"] if x["id"] not in {y["id"] for y in n["dhcp"]["networks"]}]
+    if gone:
+        out.append("# DHCP stopped and removed on: %s\n" % ", ".join(gone))
+    return "\n".join(out)
+
+
 # (key, changed(old, new), apply(new, old, user, what) -> error, verify(cfg) -> error, test(cfg) -> error,
 #  artifact(old, new) -> text). Applied in this order and rolled back in reverse.
 COMPONENTS = (
@@ -5241,6 +5846,7 @@ COMPONENTS = (
      _verify_rules, _test_rules, lambda o, n: build_ruleset(n)),
     ("nginx", lambda o, n: _nginx_view(o) != _nginx_view(n), lambda n, o, u, w: apply_nginx(n), None, None,
      lambda o, n: "\n".join(x for x in (_nginx_view(n) or ("(no nginx config)",)) if x)),
+    ("dhcp", lambda o, n: o["dhcp"] != n["dhcp"], lambda n, o, u, w: apply_dhcp(n, o, u, w), None, _test_dhcp, _dhcp_artifact),
     ("firewall", _fw_changed, lambda n, o, u, w: apply_fw(n, o["firewall"]), None, _test_fw, lambda o, n: _fw_artifact(n)),
     ("fail2ban", lambda o, n: o["fail2ban"] != n["fail2ban"], lambda n, o, u, w: apply_f2b(n), None, None,
      lambda o, n: json.dumps(n["fail2ban"], indent=2) + "\n"),
@@ -5691,6 +6297,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"rules": cfg["nat"], "counters": nat_counters(), "conflicts": nat_foreign(cfg),
                                    "ifaces": list_ifaces(), "networks": host_networks(), "ip_forward": ip_forward_on(),
                                    "forward_accept": cfg.get("forward_accept", True)})
+        if path == "/api/dhcp" and method == "GET":
+            wan = {x["iface"] for x in host_networks() if x["wan"]}
+            return self.send(200, {"networks": cfg["dhcp"]["networks"], "status": dhcp_status(cfg),
+                                   "bridges": [dict(x, sdn=x["iface"] in sdn_dhcp_vnets()) for x in host_networks()
+                                               if not x["iface"].startswith("wg")],
+                                   "wan": sorted(wan), "dnsmasq": dnsmasq_present(), "job": SDN_JOB,
+                                   "release": sh(["dhcp_release"])[0] != 127, "nics": guest_nics(),
+                                   "port67": dhcp_port_users(), "resolvers": host_resolvers()})
+        m = re.match(r"^/api/dhcp(?:/([0-9a-f]{1,16})(?:/(reservations|release|probe)(?:/([0-9a-f]{1,16}))?)?)?$", path)
+        if m:
+            return self.dhcp_api(method, m.group(1), m.group(2), m.group(3), user)
         m = re.match(r"^/api/nat(?:/([0-9a-f]{1,16}))?$", path)
         if m:
             return self.nat_api(method, m.group(1), user)
@@ -6063,6 +6680,65 @@ class Handler(BaseHTTPRequestHandler):
             issue_cert(dom["id"])
         return self.send(200, {"ok": True, "cert": want})
 
+    def dhcp_api(self, method, nid, sub, rid, user):
+        if sub == "probe" and method == "POST":
+            net = next((n for n in STATE["cfg"]["dhcp"]["networks"] if n["id"] == nid), None)
+            if not net:
+                raise ApiError("DHCP network not found", 404)
+            offers = dhcp_probe(net["bridge"])
+            own = {x["ip"] for x in bridge_networks(net["bridge"])}
+            for o in offers:
+                o["this_host"] = o["server"] in own
+            log("%s probed for DHCP servers on %s: %s" % (user, net["bridge"], ", ".join(o["server"] for o in offers) or "none"))
+            return self.send(200, {"offers": offers})
+        with LOCK:
+            cfg = STATE["cfg"]
+            nets = json.loads(json.dumps(cfg["dhcp"]["networks"]))
+            idx = next((i for i, n in enumerate(nets) if n["id"] == nid), None) if nid else None
+            if nid and idx is None:
+                raise ApiError("DHCP network not found", 404)
+            if sub == "release" and method == "POST":
+                d = self.body()
+                dhcp_release(nets[idx], str(d.get("ip", "")).strip(), str(d.get("mac", "")).strip().lower())
+                log("%s released the DHCP lease of %s on %s" % (user, d.get("ip"), nets[idx]["bridge"]))
+                return self.send(200, {"ok": True})
+            if sub == "reservations":
+                net = nets[idx]
+                res = net["reservations"]
+                ri = next((i for i, r in enumerate(res) if r["id"] == rid), None) if rid else None
+                if rid and ri is None:
+                    raise ApiError("reservation not found", 404)
+                others = [r for r in res if r["id"] != rid]
+                if method == "POST" and not rid:
+                    r = validate_dhcp_res(self.body(), net, others)
+                    res.append(r)
+                elif method == "PUT" and rid:
+                    r = validate_dhcp_res(self.body(), net, others, rid)
+                    res[ri] = r
+                elif method == "DELETE" and rid:
+                    r = res.pop(ri)
+                else:
+                    raise ApiError("method not allowed", 405)
+                what = "%s DHCP reservation %s (%s) on %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method],
+                                                            r["ip"], r["mac"], net["bridge"])
+            elif not sub:
+                others = [n for n in nets if n["id"] != nid]
+                if method == "POST" and not nid:
+                    n = validate_dhcp_net(self.body(), others, cfg, reservations=[])
+                    nets.append(n)
+                elif method == "PUT" and nid:
+                    n = validate_dhcp_net(self.body(), others, cfg, nid, reservations=nets[idx]["reservations"])
+                    nets[idx] = n
+                elif method == "DELETE" and nid:
+                    n = nets.pop(idx)
+                else:
+                    raise ApiError("method not allowed", 405)
+                what = "%s DHCP on %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method], n["bridge"])
+            else:
+                raise ApiError("method not allowed", 405)
+            txn(dict(cfg, dhcp=dict(cfg["dhcp"], networks=nets)), user, what, dry_run=self.dry_run())
+        return self.send(200, {"ok": True})
+
     def nat_api(self, method, nid, user):
         with LOCK:
             cfg = STATE["cfg"]
@@ -6399,6 +7075,10 @@ def serve(cfg):
     apply_nginx()
     if cfg["wireguard"]["tunnels"]:  # running, unchanged tunnels are left alone (systemd may have started them)
         err = apply_wg(cfg, None, "system", "startup")
+        if err:
+            log(err, "error")
+    if cfg["dhcp"]["networks"] or os.path.isdir(os.path.join(CONF_DIR, "dhcp")):
+        err = apply_dhcp(cfg, None, "system", "startup")  # running, unchanged instances are left alone
         if err:
             log(err, "error")
     if cfg["firewall"]["enabled"] and cfg["firewall"]["backend"] == "custom":
@@ -7886,6 +8566,113 @@ I18N = {
     "update nginx (no configuration workaround)": ["обновите nginx (обойти настройками нельзя)", "nginx ni yangilang (sozlamalar bilan chetlab oʻtib boʻlmaydi)"],
     "update nginx, or turn TLS session tickets off in Settings > Domains (nginx)": ["обновите nginx или выключите TLS session tickets в Настройки > Домены (nginx)", "nginx ni yangilang yoki Sozlamalar > Domenlar (nginx) da TLS session tickets ni oʻchiring"],
     "update nginx (affects domains with an HTTPS upstream)": ["обновите nginx (затрагивает домены с HTTPS-бэкендом)", "nginx ni yangilang (HTTPS upstream boʻlgan domenlarga taʼsir qiladi)"],
+    # Native DHCP
+    "Native DHCP": ["Собственный DHCP", "Oʻz DHCP serveri"],
+    "Native DHCP (settings and reservations)": ["Собственный DHCP (настройки и резервации)", "Oʻz DHCP serveri (sozlamalar va rezervlar)"],
+    "+ DHCP on a bridge": ["+ DHCP на мосту", "+ Koʻprikda DHCP"],
+    "DHCP on a bridge": ["DHCP на мосту", "Koʻprikda DHCP"],
+    "DHCP on {0}": ["DHCP на {0}", "{0} da DHCP"],
+    "DHCP for guests on an ordinary Linux bridge, without SDN: pve-gateway runs one dnsmasq per bridge (pvegw-dhcp@<bridge>, DHCP only). A reservation always gives a guest's MAC address the same IP.": ["DHCP для гостей на обычном Linux-мосту, без SDN: pve-gateway запускает отдельный dnsmasq на каждый мост (pvegw-dhcp@<мост>, только DHCP). Резервация всегда выдаёт MAC-адресу гостя один и тот же IP.", "SDN’siz oddiy Linux koʻprigidagi mehmonlar uchun DHCP: pve-gateway har bir koʻprik uchun alohida dnsmasq ishga tushiradi (pvegw-dhcp@<koʻprik>, faqat DHCP). Rezerv mehmonning MAC manziliga doim bir xil IP beradi."],
+    "Bridge": ["Мост", "Koʻprik"],
+    "Range start": ["Начало диапазона", "Diapazon boshi"],
+    "Range end": ["Конец диапазона", "Diapazon oxiri"],
+    "Gateway for clients": ["Шлюз для клиентов", "Mijozlar uchun shlyuz"],
+    "the bridge's address": ["адрес моста", "koʻprik manzili"],
+    "DNS servers for clients": ["DNS-серверы для клиентов", "Mijozlar uchun DNS serverlar"],
+    "Lease time": ["Время аренды", "Ijara muddati"],
+    "optional, e.g. lan": ["необязательно, например lan", "ixtiyoriy, masalan lan"],
+    "Excluded addresses (one address or range a-b per line)": ["Исключённые адреса (адрес или диапазон a-b, по одному в строке)", "Chiqarib tashlangan manzillar (har qatorda bitta manzil yoki a-b diapazon)"],
+    "Only guests with a reservation get an address": ["Адрес получают только гости с резервацией", "Faqat rezervi bor mehmonlar manzil oladi"],
+    "Allow on the WAN interface (this would answer DHCP requests from the provider's network)": ["Разрешить на WAN-интерфейсе (будут обслуживаться DHCP-запросы из сети провайдера)", "WAN interfeysida ruxsat berish (provayder tarmogʻidan kelgan DHCP soʻrovlariga javob beriladi)"],
+    "Another DHCP server on the same network (a router VM, the provider's box) would hand out addresses too - use Check for other DHCP servers after saving.": ["Другой DHCP-сервер в той же сети (VM-роутер, устройство провайдера) тоже будет раздавать адреса - после сохранения используйте «Найти другие DHCP-серверы».", "Shu tarmoqdagi boshqa DHCP server (router VM, provayder qurilmasi) ham manzil tarqatadi - saqlagandan keyin «Boshqa DHCP serverlarni tekshirish»dan foydalaning."],
+    "Reservation": ["Резервация", "Rezerv"],
+    "New reservation · {0}": ["Новая резервация · {0}", "Yangi rezerv · {0}"],
+    "Edit reservation · {0}": ["Изменить резервацию · {0}", "Rezervni tahrirlash · {0}"],
+    "Hostname": ["Имя хоста", "Xost nomi"],
+    "optional, e.g. web-01": ["необязательно, например web-01", "ixtiyoriy, masalan web-01"],
+    "optional, shown here only": ["необязательно, показывается только здесь", "ixtiyoriy, faqat shu yerda koʻrinadi"],
+    "no guest on this bridge - type the MAC": ["на этом мосту нет гостей - введите MAC", "bu koʻprikda mehmon yoʻq - MAC ni kiriting"],
+    "The guest's own hostname is not changed. A running guest gets the new address when it renews its lease (or after a restart).": ["Имя хоста внутри гостя не меняется. Работающий гость получит новый адрес при продлении аренды (или после перезапуска).", "Mehmonning oʻz xost nomi oʻzgarmaydi. Ishlayotgan mehmon yangi manzilni ijarani yangilaganda (yoki qayta ishga tushganda) oladi."],
+    "search IP, MAC, hostname, VM": ["поиск: IP, MAC, имя хоста, VM", "qidiruv: IP, MAC, xost nomi, VM"],
+    "Expires": ["Истекает", "Tugaydi"],
+    "lease": ["аренда", "ijara"],
+    "expired": ["истекла", "muddati oʻtgan"],
+    "now {0}": ["сейчас {0}", "hozir {0}"],
+    "the guest still uses its old lease until it renews": ["гость использует старую аренду, пока не продлит её", "mehmon ijarani yangilamaguncha eski manzilni ishlatadi"],
+    "Reserve": ["Зарезервировать", "Rezervlash"],
+    "Release": ["Освободить", "Boʻshatish"],
+    "Released": ["Освобождено", "Boʻshatildi"],
+    "reserved MACs only": ["только зарезервированные MAC", "faqat rezervlangan MAC"],
+    "{0} / {1} leased": ["выдано {0} из {1}", "{1} tadan {0} tasi berilgan"],
+    "Check for other DHCP servers": ["Найти другие DHCP-серверы", "Boshqa DHCP serverlarni tekshirish"],
+    "Check for other DHCP servers on {0}?": ["Найти другие DHCP-серверы на {0}?", "{0} da boshqa DHCP serverlarni tekshirasizmi?"],
+    "Sends one DHCP request from this host on the bridge and lists every server that answers, pve-gateway included. Takes 3 seconds; nothing is changed.": ["Отправляет с этого хоста один DHCP-запрос в мост и показывает все ответившие серверы, включая pve-gateway. Занимает 3 секунды; ничего не меняется.", "Bu xostdan koʻprikka bitta DHCP soʻrovi yuboradi va javob bergan barcha serverlarni, jumladan pve-gateway’ni koʻrsatadi. 3 soniya davom etadi; hech narsa oʻzgarmaydi."],
+    "Check": ["Проверить", "Tekshirish"],
+    "Checking…": ["Проверка…", "Tekshirilmoqda…"],
+    "No DHCP server answered.": ["Ни один DHCP-сервер не ответил.", "Hech bir DHCP server javob bermadi."],
+    "{0} (another server!)": ["{0} (другой сервер!)", "{0} (boshqa server!)"],
+    "offered {0}": ["предложил {0}", "{0} ni taklif qildi"],
+    "No leases or reservations yet.": ["Аренд и резерваций пока нет.", "Hozircha ijara va rezervlar yoʻq."],
+    "Apply the DHCP change?": ["Применить изменение DHCP?", "DHCP oʻzgarishini qoʻllaysizmi?"],
+    "Save DHCP on {0}?": ["Сохранить DHCP на {0}?", "{0} dagi DHCP ni saqlaysizmi?"],
+    "Start DHCP on {0}?": ["Запустить DHCP на {0}?", "{0} da DHCP ni ishga tushirasizmi?"],
+    "Stop DHCP on {0} and delete its settings?": ["Остановить DHCP на {0} и удалить его настройки?", "{0} dagi DHCP ni toʻxtatib, sozlamalarini oʻchirasizmi?"],
+    "Delete the reservation of {0}?": ["Удалить резервацию {0}?", "{0} rezervini oʻchirasizmi?"],
+    "Release the lease of {0}?": ["Освободить аренду {0}?", "{0} ijarasini boʻshatasizmi?"],
+    "The address is only freed on the server: the guest keeps using it until it renews. Use it for devices that are gone.": ["Адрес освобождается только на сервере: гость пользуется им, пока не продлит аренду. Подходит для устройств, которых уже нет.", "Manzil faqat serverda boʻshatiladi: mehmon ijarani yangilamaguncha undan foydalanishda davom etadi. Endi yoʻq qurilmalar uchun ishlating."],
+    "Runs: apt-get install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).": ["Выполняет: apt-get install dnsmasq (стандартная служба dnsmasq отключается; pve-gateway запускает отдельный экземпляр на каждый мост).", "Bajaradi: apt-get install dnsmasq (standart dnsmasq xizmati oʻchiriladi; pve-gateway har bir koʻprik uchun alohida nusxa ishga tushiradi)."],
+    "Click Install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).": ["Нажмите «Установить dnsmasq» (стандартная служба dnsmasq отключается; pve-gateway запускает отдельный экземпляр на каждый мост).", "«dnsmasq ni oʻrnatish»ni bosing (standart dnsmasq xizmati oʻchiriladi; pve-gateway har bir koʻprik uchun alohida nusxa ishga tushiradi)."],
+    "{0} listens on UDP 67 on all interfaces": ["{0} слушает UDP 67 на всех интерфейсах", "{0} barcha interfeyslarda UDP 67 ni tinglaydi"],
+    "Native DHCP can not start while it does - stop it first.": ["Пока это так, собственный DHCP не запустится - сначала остановите его.", "Shunday ekan, oʻz DHCP serveri ishga tushmaydi - avval uni toʻxtating."],
+    "DHCP network must be an object": ["сеть DHCP должна быть объектом", "DHCP tarmogʻi obyekt boʻlishi kerak"],
+    "DHCP network not found": ["сеть DHCP не найдена", "DHCP tarmogʻi topilmadi"],
+    "reservation must be an object": ["резервация должна быть объектом", "rezerv obyekt boʻlishi kerak"],
+    "reservation not found": ["резервация не найдена", "rezerv topilmadi"],
+    "reservation {0}: {1} - move or delete it first": ["резервация {0}: {1} - сначала перенесите или удалите её", "{0} rezervi: {1} - avval uni koʻchiring yoki oʻchiring"],
+    "MAC address must look like bc:24:11:12:34:56": ["MAC-адрес должен выглядеть как bc:24:11:12:34:56", "MAC manzil bc:24:11:12:34:56 koʻrinishida boʻlishi kerak"],
+    "{0} is a multicast MAC address, not a network card": ["{0} - групповой (multicast) MAC-адрес, а не сетевая карта", "{0} multicast MAC manzil, tarmoq kartasi emas"],
+    "{0} is not a usable address in {1}": ["{0} нельзя использовать в {1}", "{0} ni {1} da ishlatib boʻlmaydi"],
+    "hostname: letters, digits and - only (one label, max 63), e.g. web-01": ["имя хоста: только буквы, цифры и - (одна метка, не больше 63), например web-01", "xost nomi: faqat harflar, raqamlar va - (bitta yorliq, koʻpi bilan 63), masalan web-01"],
+    "VM / CT ID must be a number like 100": ["ID VM / CT должен быть числом, например 100", "VM / CT ID raqam boʻlishi kerak, masalan 100"],
+    "network device must look like net0": ["сетевое устройство должно выглядеть как net0", "tarmoq qurilmasi net0 koʻrinishida boʻlishi kerak"],
+    "{0} is the gateway address": ["{0} - адрес шлюза", "{0} shlyuz manzili"],
+    "{0} is the address of {1} itself": ["{0} - адрес самого {1}", "{0} - {1} ning oʻz manzili"],
+    "{0} is already reserved for {1}": ["{0} уже зарезервирован за {1}", "{0} allaqachon {1} uchun rezervlangan"],
+    "MAC {0} already has a reservation ({1}, {2})": ["у MAC {0} уже есть резервация ({1}, {2})", "MAC {0} da allaqachon rezerv bor ({1}, {2})"],
+    "hostname {0} is already used by {1}": ["имя хоста {0} уже использует {1}", "{0} xost nomini allaqachon {1} ishlatmoqda"],
+    "choose the bridge the guests are on, e.g. vmbr1": ["выберите мост, на котором находятся гости, например vmbr1", "mehmonlar ulangan koʻprikni tanlang, masalan vmbr1"],
+    "the range must go from the lower to the higher address": ["диапазон должен идти от меньшего адреса к большему", "diapazon kichik manzildan kattasiga borishi kerak"],
+    "the range is too large (max 65536 addresses)": ["диапазон слишком большой (не больше 65536 адресов)", "diapazon juda katta (koʻpi bilan 65536 manzil)"],
+    "bridge {0} has no IPv4 address - give it one in Proxmox (System > Network) first": ["у моста {0} нет IPv4-адреса - сначала задайте его в Proxmox (Система > Сеть)", "{0} koʻprigida IPv4 manzil yoʻq - avval uni Proxmox’da bering (System > Network)"],
+    "the range {0}-{1} is not inside a subnet of {2} ({3})": ["диапазон {0}-{1} не входит в подсеть {2} ({3})", "{0}-{1} diapazoni {2} quyi tarmogʻiga kirmaydi ({3})"],
+    "the range {0}-{1} is not inside {2}": ["диапазон {0}-{1} не входит в {2}", "{0}-{1} diapazoni {2} ga kirmaydi"],
+    "subnet {0} is too small for DHCP": ["подсеть {0} слишком мала для DHCP", "{0} quyi tarmogʻi DHCP uchun juda kichik"],
+    "exclusion {0} must be an address or a range a-b inside {1}": ["исключение {0} должно быть адресом или диапазоном a-b внутри {1}", "{0} istisnosi {1} ichidagi manzil yoki a-b diapazon boʻlishi kerak"],
+    "the range includes the network or broadcast address of {0}": ["диапазон включает адрес сети или широковещательный адрес {0}", "diapazon {0} ning tarmoq yoki broadcast manzilini oʻz ichiga oladi"],
+    "gateway {0} is not in {1}": ["шлюз {0} не входит в {1}", "{0} shlyuzi {1} ga kirmaydi"],
+    "lease time like 30m, 12h, 7d or infinite (at least 2m)": ["время аренды вида 30m, 12h, 7d или infinite (не меньше 2m)", "ijara muddati 30m, 12h, 7d yoki infinite koʻrinishida (kamida 2m)"],
+    "the range includes {0}, {1} - start after it or add it to the exclusions": ["диапазон включает {0} ({1}) - начните после него или добавьте его в исключения", "diapazon {0} ni ({1}) oʻz ichiga oladi - undan keyin boshlang yoki istisnolarga qoʻshing"],
+    "the address of {0}": ["адрес {0}", "{0} manzili"],
+    "the exclusions leave no address in the range": ["после исключений в диапазоне не осталось адресов", "istisnolardan keyin diapazonda manzil qolmadi"],
+    "{0} is the WAN interface (default route) - DHCP there would answer the provider's network; tick \"Allow on the WAN interface\" only if you are sure": ["{0} - WAN-интерфейс (маршрут по умолчанию): DHCP там будет отвечать сети провайдера; отметьте «Разрешить на WAN-интерфейсе», только если вы уверены", "{0} - WAN interfeysi (standart marshrut): u yerdagi DHCP provayder tarmogʻiga javob beradi; faqat ishonchingiz komil boʻlsa «WAN interfeysida ruxsat berish»ni belgilang"],
+    "{0} is an SDN VNet with Proxmox DHCP - manage its DHCP on the SDN part of this tab": ["{0} - VNet SDN с DHCP от Proxmox: управляйте его DHCP в разделе SDN на этой вкладке", "{0} - Proxmox DHCP’li SDN VNet: uning DHCP’sini shu yorliqning SDN qismida boshqaring"],
+    "{0} already has a DHCP network ({1}-{2}) - edit that one": ["на {0} уже есть сеть DHCP ({1}-{2}) - измените её", "{0} da allaqachon DHCP tarmogʻi bor ({1}-{2}) - oʻshani tahrirlang"],
+    "dnsmasq is not installed - click Install dnsmasq on the Network tab (or run: apt install dnsmasq && systemctl disable --now dnsmasq)": ["dnsmasq не установлен - нажмите «Установить dnsmasq» на вкладке Сеть (или выполните: apt install dnsmasq && systemctl disable --now dnsmasq)", "dnsmasq oʻrnatilmagan - Tarmoq yorligʻida «dnsmasq ni oʻrnatish»ni bosing (yoki bajaring: apt install dnsmasq && systemctl disable --now dnsmasq)"],
+    "{0} listens on UDP port 67 on all interfaces - stop it (systemctl disable --now {1}) or bind it to one interface first": ["{0} слушает UDP-порт 67 на всех интерфейсах - остановите его (systemctl disable --now {1}) или сначала привяжите к одному интерфейсу", "{0} barcha interfeyslarda UDP 67-portni tinglaydi - uni toʻxtating (systemctl disable --now {1}) yoki avval bitta interfeysga bogʻlang"],
+    "{0} already serves DHCP on {1} - stop it first": ["{0} уже раздаёт DHCP на {1} - сначала остановите его", "{0} allaqachon {1} da DHCP tarqatmoqda - avval uni toʻxtating"],
+    "DHCP on {0} did not start ({1})": ["DHCP на {0} не запустился ({1})", "{0} da DHCP ishga tushmadi ({1})"],
+    "DHCP on {0} did not start ({1}): {2}": ["DHCP на {0} не запустился ({1}): {2}", "{0} da DHCP ishga tushmadi ({1}): {2}"],
+    "no lease for {0} ({1}) on {2}": ["нет аренды для {0} ({1}) на {2}", "{2} da {0} ({1}) uchun ijara yoʻq"],
+    "cannot release the lease: {0}": ["не удалось освободить аренду: {0}", "ijarani boʻshatib boʻlmadi: {0}"],
+    "cannot probe on {0}: {1} (port 68 in use by a DHCP client on this host?)": ["не удалось проверить на {0}: {1} (порт 68 занят DHCP-клиентом на этом хосте?)", "{0} da tekshirib boʻlmadi: {1} (68-portni shu xostdagi DHCP mijoz band qilganmi?)"],
+    "native DHCP: dnsmasq": ["собственный DHCP: dnsmasq", "oʻz DHCP serveri: dnsmasq"],
+    "the instance is {0} - see Debug > DHCP {1}; journal: {2}": ["экземпляр в состоянии {0} - см. Отладка > DHCP {1}; журнал: {2}", "nusxa holati: {0} - Debug > DHCP {1} ga qarang; jurnal: {2}"],
+    "{0} no longer has an address in {1} - guests get a gateway that does not answer": ["у {0} больше нет адреса в {1} - гости получают шлюз, который не отвечает", "{0} da endi {1} dagi manzil yoʻq - mehmonlar javob bermaydigan shlyuz oladi"],
+    "{0}-{1}, {2} of {3} addresses leased, {4} reservation(s)": ["{0}-{1}, выдано адресов: {2} из {3}, резерваций: {4}", "{0}-{1}, {3} tadan {2} ta manzil berilgan, {4} ta rezerv"],
+    "{0}-{1}, {2} of {3} addresses leased, {4} reservation(s) - the pool is almost full, make the range larger": ["{0}-{1}, выдано адресов: {2} из {3}, резерваций: {4} - пул почти заполнен, увеличьте диапазон", "{0}-{1}, {3} tadan {2} ta manzil berilgan, {4} ta rezerv - pul deyarli toʻla, diapazonni kattalashtiring"],
+    "DHCP on {0}: other DHCP server": ["DHCP на {0}: другой DHCP-сервер", "{0} da DHCP: boshqa DHCP server"],
+    "DHCP on {0}: DNS": ["DHCP на {0}: DNS", "{0} da DHCP: DNS"],
+    "no DNS server for clients - edit the network and add one": ["для клиентов не задан DNS-сервер - измените сеть и добавьте его", "mijozlar uchun DNS server yoʻq - tarmoqni tahrirlab, uni qoʻshing"],
     # Outbound NAT
     "Outbound NAT": ["Исходящий NAT", "Chiquvchi NAT"],
     "+ NAT rule": ["+ Правило NAT", "+ NAT qoidasi"],
@@ -8236,6 +9023,14 @@ INDEX_HTML = r"""<!doctype html>
     <div class="card scroll" id="natBox" hidden><table>
       <thead><tr><th>On</th><th>Name</th><th>Source network</th><th>Out via</th><th>Address</th><th class="num">New connections</th><th></th></tr></thead>
       <tbody id="natRows"></tbody></table></div>
+    <div class="sub-head"><h2>Native DHCP</h2><span id="dhcpState"></span><span class="spacer"></span>
+      <button type="button" id="dhcpInstall" class="ghost" hidden>Install dnsmasq</button>
+      <button type="button" id="dhcpAdd">+ DHCP on a bridge</button></div>
+    <p class="muted small">DHCP for guests on an ordinary Linux bridge, without SDN: pve-gateway runs one dnsmasq per bridge
+      (pvegw-dhcp@&lt;bridge&gt;, DHCP only). A reservation always gives a guest's MAC address the same IP.</p>
+    <p id="dhcpErr" class="err"></p>
+    <ul id="dhcpChecks" class="checks card" hidden></ul>
+    <div id="dhcpNets"></div>
     <div class="sub-head"><h2>Network: DHCP, IPAM &amp; DNS</h2><span id="sdnState"></span><span class="spacer"></span>
       <button type="button" id="sdnInstall" hidden>Install dnsmasq</button>
       <button type="button" id="sdnNewZone" class="ghost" hidden>+ Zone</button></div>
@@ -8469,6 +9264,45 @@ INDEX_HTML = r"""<!doctype html>
       <label class="check"><input type="checkbox" name="snat" checked> SNAT (internet through this host)</label>
     </div>
     <p id="sdnSErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="dhcpDlg">
+  <form id="dhcpForm" class="form">
+    <h2 id="dhcpTitle">DHCP on a bridge</h2>
+    <div class="grid">
+      <label class="wide">Bridge<select name="bridge"></select></label>
+      <label>Range start<input name="start" placeholder="10.10.10.100" spellcheck="false"></label>
+      <label>Range end<input name="end" placeholder="10.10.10.200" spellcheck="false"></label>
+      <label>Gateway for clients<input name="gateway" placeholder="the bridge's address" spellcheck="false"></label>
+      <label>DNS servers for clients<input name="dns" spellcheck="false"></label>
+      <label>Lease time<input name="lease_time" placeholder="12h" spellcheck="false"></label>
+      <label>Domain<input name="domain" placeholder="optional, e.g. lan" spellcheck="false"></label>
+      <label class="wide">Excluded addresses (one address or range a-b per line)<textarea name="exclusions" rows="2" spellcheck="false" placeholder="10.10.10.150-10.10.10.159"></textarea></label>
+      <label class="wide">Comment<input name="comment" maxlength="120" placeholder="optional"></label>
+      <label class="check wide"><input type="checkbox" name="known_only"> Only guests with a reservation get an address</label>
+      <label class="check wide dhcp-wan"><input type="checkbox" name="allow_wan"> Allow on the WAN interface (this would answer DHCP requests from the provider's network)</label>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+    </div>
+    <p class="muted small">Another DHCP server on the same network (a router VM, the provider's box) would hand out addresses too - use Check for other DHCP servers after saving.</p>
+    <p id="dhcpFErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="dhcpRDlg">
+  <form id="dhcpRForm" class="form">
+    <h2 id="dhcpRTitle">Reservation</h2>
+    <div class="grid">
+      <label class="wide">Guest network device<select name="guest"></select></label>
+      <label>MAC address<input name="mac" placeholder="bc:24:11:12:34:56" spellcheck="false"></label>
+      <label>IP address<input name="ip" spellcheck="false"></label>
+      <label>Hostname<input name="hostname" placeholder="optional, e.g. web-01" spellcheck="false"></label>
+      <label>Name<input name="name" maxlength="40" placeholder="optional, shown here only"></label>
+    </div>
+    <p class="muted small">The guest's own hostname is not changed. A running guest gets the new address when it renews its lease (or after a restart).</p>
+    <p id="dhcpRErr" class="err"></p>
     <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
   </form>
 </dialog>
@@ -8729,6 +9563,7 @@ button.net:hover{border-color:var(--muted)}button.net.wan{border-color:var(--acc
 form > .hint{margin:12px 0 0}
 #wcFields:empty{display:none}
 .names a{color:var(--fg);text-decoration:none;font-weight:500}.names a:hover{text-decoration:underline}
+.dhcp-card{padding:12px 14px;margin-bottom:12px}.dhcp-card .dhcp-head{margin:0 0 6px}.dhcp-card .dhcp-tools{margin:6px 0}.dhcp-card .meta{color:var(--muted);font-size:12px;margin:0}.dhcp-card .sub-head{flex-wrap:wrap;gap:8px}.dhcp-card pre{max-height:120px;overflow:auto}
 .names .alias{display:block;color:var(--muted);font-size:12px}.warn-text{color:var(--warn)}
 .pending-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:12px;border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 #view-network .sub-head{flex-wrap:wrap}#view-network .sub-head button{white-space:nowrap}
@@ -9769,6 +10604,171 @@ $('#wgInstall').onclick = async () => { if (!await ask('Install WireGuard?', 'Ru
 // ---- Network: Proxmox SDN (zones, VNets, subnets with DHCP, IPAM, DNS)
 let SDN = null, sdnZEdit = null, sdnSEdit = null, sdnSVnet = null, sdnErr = '';
 const sdnState = s => s ? el('span', {class: 'chip warn', textContent: s, title: 'not applied yet - click Apply SDN changes'}) : null;
+// ---- native DHCP (Network tab)
+let DHCP = null, dhcpEditing = null, dhcpRNet = null, dhcpREditing = null;
+const DHCP_FILTER = {}, DHCP_PROBE = {};
+async function loadDhcp() {
+  try { DHCP = await api('GET', '/api/dhcp'); renderDhcp(); $('#dhcpErr').textContent = ''; } catch (e) { $('#dhcpErr').textContent = e.message; }
+  if (DHCP && DHCP.job && DHCP.job.state === 'pending' && view === 'network') setTimeout(loadDhcp, 1500);
+}
+const ip2n = ip => ip.split('.').reduce((a, x) => a * 256 + +x, 0);
+const n2ip = n => [24, 16, 8, 0].map(s => Math.floor(n / 2 ** s) % 256).join('.');
+function fmtLeft(t) {
+  const s = t - Date.now() / 1000;
+  return s <= 0 ? '' : s < 3600 ? Math.ceil(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' d';
+}
+function renderDhcp() {
+  const d = DHCP, job = d.job || {};
+  const on = d.networks.filter(n => n.enabled);
+  $('#dhcpState').replaceChildren(on.length ? el('span', {class: 'chip ok', textContent: on.length + ' active'}) : el('span', {class: 'chip', textContent: 'none'}));
+  $('#dhcpInstall').hidden = d.dnsmasq; $('#dhcpInstall').disabled = job.state === 'pending';
+  const items = [];
+  if (!d.dnsmasq) items.push({status: on.length ? 'fail' : 'info', name: 'dnsmasq is not installed', detail: job.state === 'pending' ? job.msg : 'Click Install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).'});
+  for (const u of d.port67.filter(u => !u.dev && u.proc !== 'dnsmasq'))
+    items.push({status: 'warn', name: u.proc + ' listens on UDP 67 on all interfaces', detail: 'Native DHCP can not start while it does - stop it first.'});
+  $('#dhcpChecks').hidden = !items.length; renderChecks($('#dhcpChecks'), items);
+  const act = document.activeElement, nid = act && act.dataset && act.dataset.nid;  // keep typing in a search box
+  $('#dhcpNets').replaceChildren(...d.networks.map(dhcpCard));
+  const box = nid && $('#dhcpNets').querySelector('input[data-nid="' + nid + '"]');
+  if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+}
+function dhcpCard(n) {
+  const st = DHCP.status[n.id] || {leases: []}, res = n.reservations;
+  const leaseBy = {}; for (const l of st.leases) if (!leaseBy[l.mac] || l.state === 'active') leaseBy[l.mac] = l;
+  const nicBy = {}; for (const x of DHCP.nics) nicBy[x.mac] = x;
+  const rows = res.map(r => ({kind: 'reserved', ip: r.ip, mac: r.mac, hostname: r.hostname, name: r.name, r, l: leaseBy[r.mac]}))
+    .concat(st.leases.filter(l => !res.some(r => r.mac === l.mac)).map(l => ({kind: l.state === 'active' ? 'lease' : 'expired', ip: l.ip, mac: l.mac, hostname: l.hostname, l})));
+  rows.sort((a, b) => ip2n(a.ip) - ip2n(b.ip));
+  const q = (DHCP_FILTER[n.id] || '').toLowerCase();
+  const guestOf = row => { const g = nicBy[row.mac]; return g ? (g.name || '') + ' · ' + g.vmid + ' ' + g.nic : ''; };
+  const shown = rows.filter(row => !q || [row.ip, row.mac, row.hostname, row.name || '', guestOf(row)].join(' ').toLowerCase().includes(q));
+  const chip = {active: ['ok', 'running'], off: ['', 'off'], failed: ['bad', 'failed'], inactive: ['bad', 'stopped']}[st.state] || ['bad', st.state];
+  const probe = DHCP_PROBE[n.id];
+  const tbody = el('tbody', {}, ...shown.map(row => {
+    const g = nicBy[row.mac], l = row.l, online = l && l.state === 'active';
+    return el('tr', {class: row.kind === 'expired' ? 'off' : ''},
+      el('td', {class: 'mono', textContent: row.ip}),
+      el('td', {class: 'mono small', textContent: row.mac}),
+      el('td', {class: 'names'}, el('span', {class: 'no-tr', textContent: row.hostname || '—'}), row.name ? el('span', {class: 'alias no-tr', textContent: row.name}) : null),
+      el('td', {class: 'small no-tr', textContent: g ? (g.name || '') + ' (' + g.vmid + ', ' + g.nic + ')' : ''}),
+      el('td', {}, row.kind === 'reserved' ? el('span', {class: 'chip ok', textContent: 'reserved'}) : row.kind === 'lease' ? el('span', {class: 'chip', textContent: 'lease'}) : el('span', {class: 'chip', textContent: 'expired'}),
+        online && row.kind === 'reserved' && l.ip !== row.ip ? el('span', {class: 'chip warn', title: 'the guest still uses its old lease until it renews', textContent: 'now ' + l.ip}) : null),
+      el('td', {class: 'small', textContent: online ? (l.expires ? fmtLeft(l.expires) : 'never') : row.kind === 'expired' && l.last ? new Date(l.last * 1000).toLocaleDateString() : ''}),
+      el('td', {class: 'num'},
+        row.kind === 'reserved' ? el('button', {class: 'link', textContent: 'Edit', onclick: () => openDhcpRes(n, row.r)}) : el('button', {class: 'link', textContent: 'Reserve', onclick: () => openDhcpRes(n, null, row)}),
+        online ? el('button', {class: 'link', textContent: 'Release', onclick: () => releaseLease(n, l)}) : null,
+        row.kind === 'reserved' ? el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveDhcp('/api/dhcp/' + n.id + '/reservations/' + row.r.id, null, 'Delete the reservation of ' + row.ip + '?')}) : null));
+  }));
+  const search = el('input', {placeholder: 'search IP, MAC, hostname, VM', spellcheck: false, value: DHCP_FILTER[n.id] || '', style: 'width:240px',
+    oninput: e => { DHCP_FILTER[n.id] = e.target.value; renderDhcp(); }});
+  search.dataset.nid = n.id;
+  const card = el('div', {class: 'card dhcp-card'},
+    el('div', {class: 'sub-head dhcp-head'},
+      el('input', {type: 'checkbox', class: 'switch', checked: n.enabled, title: n.enabled ? 'Disable' : 'Enable',
+        onchange: async e => { if (await askToggle(e, 'DHCP on ' + n.bridge)) saveDhcp('/api/dhcp/' + n.id, Object.assign({}, n, {enabled: e.target.checked}), null, true); }}),
+      el('b', {class: 'mono', textContent: n.bridge}),
+      el('span', {class: 'mono small', textContent: n.start + ' – ' + n.end}),
+      el('span', {class: 'chip ' + chip[0], textContent: chip[1]}),
+      n.known_only ? el('span', {class: 'chip warn', textContent: 'reserved MACs only'}) : null,
+      st.pool ? el('span', {class: 'muted small', textContent: st.used + ' / ' + st.pool + ' leased'}) : null,
+      el('span', {class: 'spacer'}),
+      el('button', {class: 'link', textContent: 'Check for other DHCP servers', onclick: () => probeDhcp(n)}),
+      el('button', {class: 'link', textContent: 'Edit', onclick: () => openDhcp(n)}),
+      el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveDhcp('/api/dhcp/' + n.id, null, 'Stop DHCP on ' + n.bridge + ' and delete its settings?')})),
+    el('p', {class: 'meta no-tr', textContent: 'gateway ' + (n.gateway || '—') + ' · DNS ' + (n.dns.join(', ') || '—') + ' · ' + n.lease_time + (n.domain ? ' · ' + n.domain : '') + (n.exclusions.length ? ' · excl. ' + n.exclusions.join(', ') : '') + (n.comment ? ' · ' + n.comment : '')}),
+    st.journal ? el('pre', {class: 'small', textContent: st.journal}) : null,
+    probe ? el('p', {class: probe.err ? 'err' : 'small'}, probe.err || (probe.offers.length ? null : 'No DHCP server answered.'),
+      ...(probe.offers || []).map(o => el('span', {class: 'chip ' + (o.this_host ? 'ok' : 'bad'), title: 'offered ' + o.offer,
+        textContent: o.server + (o.this_host ? ' (this host)' : ' (another server!)')}))) : null,
+    el('div', {class: 'sub-head dhcp-tools'}, search, el('span', {class: 'spacer'}),
+      el('button', {class: 'ghost', textContent: '+ Reservation', onclick: () => openDhcpRes(n, null)})),
+    el('div', {class: 'scroll'}, el('table', {},
+      el('thead', {}, el('tr', {}, ...['IP', 'MAC', 'Hostname', 'Guest', 'Status', 'Expires', ''].map(h => el('th', {textContent: h})))),
+      tbody)),
+    !rows.length ? el('p', {class: 'muted small', textContent: 'No leases or reservations yet.'}) : null);
+  return card;
+}
+async function saveDhcp(url, data, question, isToggle) {
+  const method = data === null ? 'DELETE' : /\/[0-9a-f]+$/.test(url) ? 'PUT' : 'POST';
+  const dlg = [...document.querySelectorAll('#dhcpDlg, #dhcpRDlg')].find(x => x.open), errEl = dlg && dlg.querySelector('.err');
+  const fail = e => { if (errEl) errEl.textContent = e.message; else flash(e.message, true); loadDhcp(); return false; };
+  let pv;
+  try { pv = await api(method, url + '?dry_run=1', data || undefined); } catch (e) { return fail(e); }
+  if (!isToggle && !await ask(question || 'Apply the DHCP change?', 'It takes effect now.', data === null ? 'Delete' : 'Apply', data === null, previewBox(pv))) { loadDhcp(); return false; }
+  try { await api(method, url, data || undefined); flash('Saved'); } catch (e) { return fail(e); }
+  loadDhcp(); return true;
+}
+function openDhcp(n) {
+  dhcpEditing = n; const f = $('#dhcpForm'); $('#dhcpFErr').textContent = '';
+  $('#dhcpTitle').textContent = n ? 'DHCP on ' + n.bridge : 'DHCP on a bridge';
+  const used = DHCP.networks.filter(x => !n || x.id !== n.id).map(x => x.bridge);
+  const brs = [...new Set(DHCP.bridges.map(b => b.iface))].filter(b => !used.includes(b));
+  f.bridge.replaceChildren(...brs.map(b => { const nets = DHCP.bridges.filter(x => x.iface === b);
+    return el('option', {value: b, disabled: nets.some(x => x.sdn), textContent: b + ' — ' + nets.map(x => x.cidr).join(', ') + (nets.some(x => x.wan) ? ' · WAN' : '') + (nets.some(x => x.sdn) ? ' · SDN DHCP' : '')}); }));
+  f.bridge.disabled = !!n;
+  if (n) f.bridge.value = n.bridge; else { const lan = brs.find(b => !DHCP.wan.includes(b) && !DHCP.bridges.some(x => x.iface === b && x.sdn)); if (lan) f.bridge.value = lan; }
+  for (const k of ['start', 'end', 'gateway', 'lease_time', 'domain', 'comment']) f[k].value = n ? n[k] || '' : '';
+  f.dns.value = n ? n.dns.join(', ') : ''; f.dns.placeholder = DHCP.resolvers.join(', ');
+  f.exclusions.value = n ? n.exclusions.join('\n') : '';
+  f.known_only.checked = n ? n.known_only : false; f.allow_wan.checked = n ? n.allow_wan : false; f.enabled.checked = n ? n.enabled : true;
+  if (!n) dhcpSuggest(); dhcpWan(); $('#dhcpDlg').showModal();
+}
+function dhcpSuggest() {  // a /24 gets .100-.200; smaller networks most of their addresses
+  const f = $('#dhcpForm'), b = DHCP.bridges.find(x => x.iface === f.bridge.value);
+  if (!b) return;
+  const [ip, bits] = b.cidr.split('/'), size = 2 ** (32 - +bits), net = ip2n(ip) - ip2n(ip) % size;
+  const a = size >= 256 ? net + 100 : net + Math.ceil(size / 2), z = size >= 256 ? net + 200 : net + size - 2;
+  f.start.value = n2ip(a); f.end.value = n2ip(z); f.gateway.placeholder = ip;
+}
+function dhcpWan() { const f = $('#dhcpForm'); f.querySelector('.dhcp-wan').hidden = !DHCP.wan.includes(f.bridge.value); }
+$('#dhcpForm').bridge.addEventListener('change', () => { dhcpSuggest(); dhcpWan(); });
+$('#dhcpForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target;
+  const data = {bridge: f.bridge.value, start: f.start.value.trim(), end: f.end.value.trim(), gateway: f.gateway.value.trim(),
+    dns: f.dns.value.split(/[\s,]+/).filter(Boolean), lease_time: f.lease_time.value.trim() || '12h', domain: f.domain.value.trim(),
+    exclusions: f.exclusions.value.split(/[\s,]+/).filter(Boolean), comment: f.comment.value.trim(),
+    known_only: f.known_only.checked, allow_wan: f.allow_wan.checked, enabled: f.enabled.checked};
+  if (await saveDhcp(dhcpEditing ? '/api/dhcp/' + dhcpEditing.id : '/api/dhcp', data, (dhcpEditing ? 'Save DHCP on ' : 'Start DHCP on ') + data.bridge + '?')) $('#dhcpDlg').close();
+});
+function openDhcpRes(n, r, from) {
+  dhcpRNet = n; dhcpREditing = r; const f = $('#dhcpRForm'); $('#dhcpRErr').textContent = '';
+  $('#dhcpRTitle').textContent = (r ? 'Edit reservation' : 'New reservation') + ' · ' + n.bridge;
+  const list = DHCP.nics.filter(x => x.bridge === n.bridge);
+  f.guest.replaceChildren(el('option', {value: '', textContent: list.length ? 'type the MAC yourself' : 'no guest on this bridge - type the MAC'}),
+    ...list.map((x, i) => el('option', {value: i, textContent: (x.name || x.vmid) + ' · ' + x.vmid + ' ' + x.nic + ' (' + x.mac + ')'})));
+  const src = r || from || {};
+  f.mac.value = src.mac || ''; f.ip.value = src.ip || ''; f.hostname.value = src.hostname || ''; f.name.value = (r && r.name) || '';
+  const g = list.findIndex(x => x.mac === f.mac.value); f.guest.value = g >= 0 ? g : '';
+  f.guest.onchange = () => { const x = list[f.guest.value]; if (x) { f.mac.value = x.mac; if (!f.name.value) f.name.value = x.name || '';
+    if (!f.hostname.value) f.hostname.value = (x.name || '').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 63); } };
+  $('#dhcpRDlg').showModal();
+}
+$('#dhcpRForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target, n = dhcpRNet;
+  const g = DHCP.nics.find(x => x.mac === f.mac.value.trim().toLowerCase().replace(/-/g, ':') && x.bridge === n.bridge);
+  const data = {mac: f.mac.value.trim(), ip: f.ip.value.trim(), hostname: f.hostname.value.trim(), name: f.name.value.trim(),
+    vmid: g ? g.vmid : (dhcpREditing && dhcpREditing.vmid) || '', nic: g ? g.nic : (dhcpREditing && dhcpREditing.nic) || ''};
+  const url = '/api/dhcp/' + n.id + '/reservations' + (dhcpREditing ? '/' + dhcpREditing.id : '');
+  if (await saveDhcp(url, data, 'Reserve ' + data.ip + ' for ' + data.mac + '?')) $('#dhcpRDlg').close();
+});
+async function releaseLease(n, l) {
+  if (!await ask('Release the lease of ' + l.ip + '?', 'The address is only freed on the server: the guest keeps using it until it renews. Use it for devices that are gone.', 'Release', true)) return;
+  try { await api('POST', '/api/dhcp/' + n.id + '/release', {ip: l.ip, mac: l.mac}); flash('Released'); } catch (e) { flash(e.message, true); }
+  loadDhcp();
+}
+async function probeDhcp(n) {
+  if (!await ask('Check for other DHCP servers on ' + n.bridge + '?', 'Sends one DHCP request from this host on the bridge and lists every server that answers, pve-gateway included. Takes 3 seconds; nothing is changed.', 'Check')) return;
+  DHCP_PROBE[n.id] = {offers: [], err: ''}; flash('Checking…');
+  try { DHCP_PROBE[n.id] = await api('POST', '/api/dhcp/' + n.id + '/probe', {}); } catch (e) { DHCP_PROBE[n.id] = {offers: [], err: e.message}; }
+  renderDhcp();
+}
+$('#dhcpAdd').onclick = () => openDhcp(null);
+$('#dhcpInstall').onclick = async () => {
+  if (!await ask('Install dnsmasq?', 'Runs: apt-get install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).', 'Install')) return;
+  try { await api('POST', '/api/sdn/install', {}); } catch (e) { flash(e.message, true); }
+  loadDhcp();
+};
+
 // ---- outbound NAT (Network tab)
 let NAT = null, natEditing = null;
 async function loadNat() {
@@ -9843,6 +10843,7 @@ $('#natForm').addEventListener('submit', async e => {
 
 async function loadNetwork() {
   loadNat();
+  loadDhcp();
   try { SDN = await api('GET', '/api/sdn'); renderNetwork(); } catch (e) { $('#sdnMsg').textContent = e.message; }
   if (SDN && SDN.job && SDN.job.state === 'pending' && view === 'network') setTimeout(loadNetwork, 1000);  // apply / install running
 }
