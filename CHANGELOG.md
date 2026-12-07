@@ -4,6 +4,16 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.22.1 - 2026-12-07
+- WireGuard: tunnels that version 1.15 and older lost from the list (a service restart dropped a running tunnel from
+  the config while its interface kept running) are shown on the VPN tab and in Debug, and **Adopt** takes them back:
+  the tunnel, its peers (names from the config comments), preshared keys and site networks are rebuilt from the
+  running config, without restarting the tunnel (`wg syncconf`). Peer private keys still stored by pve-gateway are
+  matched by public key, so device configs can be downloaded again. Interfaces made outside pve-gateway are listed
+  and left alone.
+- A tunnel that is new to the config but already runs with the same address is synced instead of restarted.
+- New mock scenario `wg-lost`.
+
 ## 1.22.0 - 2026-12-07
 - DNS server for guests on the Network tab: a caching dnsmasq (`pvegw-dns.service`) on the addresses of the bridges
   you choose, separate from the DHCP instances (they keep `port=0`). Upstream servers (default: the host's),

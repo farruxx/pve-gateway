@@ -259,6 +259,7 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `wg-strip-fails` | `wg-quick strip` fails; peer changes are not applied blindly |
 | `wg-port-busy` | another program (openvpn) listens on UDP 51821 |
 | `wg-unmanaged` | a hand-made `wg1` that pve-gateway must not touch |
+| `wg-lost` | tunnel `wg3` from pve-gateway 1.14 runs but is missing from the list (Adopt it on the VPN tab) |
 | `wg-down` | WireGuard interfaces disappear while systemd says active (auto-recovery) |
 | `no-stream-module` | nginx without its stream module, so PROXY protocol port rules can't be saved (Install button in the rule dialog) |
 | `no-dnsmasq` | dnsmasq is missing, so SDN DHCP can't work (Install button on the Network tab) |
@@ -305,6 +306,7 @@ Peer changes are applied with `wg syncconf`, so connected clients stay connected
   - a subnet change that would leave peers outside it.
 - **If applying fails**, the previous `/etc/wireguard/<name>.conf` is restored (a copy stays in `<name>.conf.prev`) and the tunnel is brought back to how it was. Other tunnels are still applied. Keys of deleted tunnels and peers are removed only after everything worked, and a deleted tunnel's config is kept as `<name>.conf.removed`.
 - **Health** (on each tunnel card and in Debug): the config file, the interface and its administrative state, the listen port, the routes, the systemd unit, the last apply with its error and rollback, and handshakes (information only).
+- **Lost tunnels:** version 1.15 and older dropped a running tunnel from the list when the service restarted, while its interface kept running. The VPN tab lists such interfaces; **Adopt** takes one back as it runs (no restart), with its peers, preshared keys and site networks, and with the device keys pve-gateway still has. Interfaces made outside pve-gateway are left alone.
 - **Auto-recovery** (optional, off by default) brings back an interface that disappeared. It waits 1, 5, 15 and 60 minutes between tries, makes at most 6 tries a day, and then sends an alert. Offline peers never cause a restart.
 - **Logging.** The log records who changed what and why, a summary of the change without keys, the exit codes, and the rollback result. Keys never appear in the log, even with verbose logging.
 
