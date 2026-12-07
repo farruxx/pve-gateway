@@ -46,7 +46,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.15.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.16.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -99,7 +99,7 @@ DEFAULTS = {
     # Host firewall (inbound): backend "custom" = pve-gateway's own iptables/ip6tables chain, "pve" = Proxmox firewall
     "firewall": {"backend": "custom", "enabled": False, "policy": "accept", "allow_ping": True, "rules": []},
     # WireGuard tunnels; private keys live in <config dir>/wireguard/*.key (0600), never in config.json
-    "wireguard": {"tunnels": []},
+    "wireguard": {"tunnels": [], "auto_recover": False},
     "fail2ban": {"managed": False, "bantime": "1h", "findtime": "10m", "maxretry": 5, "ignoreip": [],
                  "jails": {"sshd": True, "proxmox": True, "pve-gateway": True, "nginx-botsearch": True, "recidive": True}},
 }
@@ -194,13 +194,13 @@ def normalize_config(raw):
     except ApiError as e:
         log("firewall settings invalid (%s) - firewall disabled" % e, "error")
         cfg["firewall"] = json.loads(json.dumps(DEFAULTS["firewall"]))
-    wg = {"tunnels": []}
+    wg = {"tunnels": [], "auto_recover": bool((cfg.get("wireguard") or {}).get("auto_recover", False))}
     for t in (cfg.get("wireguard") or {}).get("tunnels", []):
-        try:
-            nt = validate_wg_tunnel(t, wg["tunnels"], cfg, t.get("id"))
+        try:  # checks=False: the tunnel's own running interface / port must not get it dropped (v1.15 and older did)
+            nt = validate_wg_tunnel(t, wg["tunnels"], cfg, t.get("id"), checks=False)
             nt["public_key"] = t.get("public_key", "")
             for p in t.get("peers", []):
-                np_ = validate_wg_peer(p, nt, p.get("id"))
+                np_ = validate_wg_peer(p, nt, p.get("id"), checks=False)
                 np_["public_key"] = p.get("public_key", "")
                 nt["peers"].append(np_)
             wg["tunnels"].append(nt)
@@ -466,11 +466,12 @@ def validate_rule(data, others, cfg, rid=None):
 
 # --------------------------------------------------------------------------- iptables
 
-def run(cmd, data=None, check_only=False, timeout=30):
-    """Run a command. check_only=True: a non-zero exit is an expected answer, not an error."""
+def run(cmd, data=None, check_only=False, timeout=30, secret=False):
+    """Run a command. check_only=True: a non-zero exit is an expected answer, not an error.
+    secret=True: stdin and output carry keys - they never reach the log (only the exit code does)."""
     line = " ".join(cmd)
     if DRY_RUN and not check_only:  # read-only queries (check_only) still run for real
-        log("[dry-run] $ %s%s" % (line, "\n" + data.rstrip() if data else ""))
+        log("[dry-run] $ %s%s" % (line, "\n" + data.rstrip() if data and not secret else ""))
         return 0, ""
     t = time.time()
     if MOCK:
@@ -484,11 +485,19 @@ def run(cmd, data=None, check_only=False, timeout=30):
         except (OSError, subprocess.TimeoutExpired) as e:
             rc, out = 1, str(e)
     if rc != 0 and not check_only:
-        log("$ %s -> exit %d: %s" % (line, rc, out), "warn")
+        log("$ %s -> exit %d: %s" % (line, rc, scrub(out) if secret else out), "warn")
     else:
         log("$ %s -> exit %d (%dms)%s" % (line, rc, (time.time() - t) * 1000,
-                                         ("\n" + data.rstrip()) if data else ""), "debug")
+                                         ("\n" + data.rstrip()) if data and not secret else ""), "debug")
     return rc, out
+
+
+KEYISH_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=(?![A-Za-z0-9+/=])")
+
+
+def scrub(text):
+    """Hide anything shaped like a WireGuard key (private, preshared or public) in text bound for a log."""
+    return KEYISH_RE.sub("(key hidden)", text or "")
 
 
 def sh(cmd, timeout=10):
@@ -666,6 +675,7 @@ def watchdog():
             if not DRY_RUN and not hooks_active():
                 log("hooks missing (iptables flushed?), re-applying rules", "warn")
                 apply_rules()
+            wg_recover_tick()
             fw = STATE["cfg"]["firewall"]
             if not DRY_RUN and fw["enabled"] and fw["backend"] == "custom" and \
                     run(["iptables", "-C", "INPUT", "-j", CH_IN], check_only=True)[0] != 0:
@@ -2289,11 +2299,9 @@ def checks():
                 "apt update fails with 401 - switch to no-subscription: curl -fsSL %s/master/install.sh | sh -s -- fix-repos"
                 % (", ".join(repos), REPO_RAW))
     for t in cfg["wireguard"]["tunnels"]:
-        if t["enabled"]:
-            stt = wg_status(t)
-            online = sum(1 for x in stt["peers"].values() if x["online"])
-            add("WireGuard %s" % t["name"], _st(stt["up"]), "up, %d/%d peers online, UDP %d" % (online, len(t["peers"]), t["port"])
-                if stt["up"] else "down - try: wg-quick up %s; journalctl -u wg-quick@%s" % (t["name"], t["name"]))
+        if t["enabled"] or t["name"] in WG_STATE:
+            for h in wg_health(t):
+                add("WireGuard %s: %s" % (t["name"], h["name"]), h["status"], h["detail"])
     sdn_checks(add)
     bks = list_backups()
     if bks:
@@ -3407,10 +3415,87 @@ def wg_genkey():
 
 
 def wg_pubkey(priv):
-    rc, pub = run(["wg", "pubkey"], data=priv + "\n", check_only=True)
+    rc, pub = run(["wg", "pubkey"], data=priv + "\n", check_only=True, secret=True)  # stdin is the private key
     if rc != 0 or not WG_KEY_RE.match(pub.strip()):
         raise ApiError("cannot derive the WireGuard public key", 500)
     return pub.strip()
+
+
+WG_LOCK = threading.RLock()  # one WireGuard operation at a time (API, restore, startup, auto-recovery)
+WG_STATE = {}    # tunnel name -> last apply {"t", "ok", "action", "error", "rollback", "by", "reason"}
+WG_RECOVER = {}  # tunnel name -> {"tries": [timestamps], "next": time, "gave_up": bool}
+WG_RECOVER_DELAYS = (60, 300, 900, 3600)
+WG_RECOVER_MAX = 6  # attempts per 24 h, then it stops and alerts
+WG_MARK = "# pve-gateway managed tunnel "
+
+
+def wg_conf_path(t):
+    p = "/etc/wireguard/%s.conf" % (t if isinstance(t, str) else t["name"])
+    return MOCK.path_for(p) if MOCK else p
+
+
+def wg_conf_owner(name):
+    """Who owns /etc/wireguard/<name>.conf: a tunnel id (our marker), "legacy" (written by an older pve-gateway),
+    "foreign" (hand-made or another tool) or None (no file)."""
+    text = _read(wg_conf_path(name))
+    if text is None:
+        return None
+    m = re.search(r"^%s([0-9a-f]+)" % re.escape(WG_MARK), text, re.M)
+    if m:
+        return m.group(1)
+    return "legacy" if "# Generated by pve-gateway" in text else "foreign"
+
+
+def wg_owned_by(name, tid):
+    return wg_conf_owner(name) in (None, "legacy", tid)
+
+
+def wg_link_exists(name):
+    return sh(["ip", "-o", "link", "show", "dev", name])[0] == 0
+
+
+def wg_listen_port(name):
+    rc, out = sh(["wg", "show", name, "listen-port"])
+    return int(out.strip()) if rc == 0 and out.strip().isdigit() else None
+
+
+def wg_udp_port_user(port, name):
+    """Who else listens on UDP <port>: a program name, "another socket", or None (free, or this tunnel itself)."""
+    rc, out = sh(["ss", "-Hlunp"])
+    for line in out.splitlines() if rc == 0 else []:
+        if re.search(r":%d\s" % port, line + " "):
+            if wg_listen_port(name) == port:
+                return None
+            m = re.search(r'\(\("([^"]+)"', line)
+            return m.group(1) if m else "another socket (a WireGuard interface or a kernel service)"
+    return None
+
+
+def wg_free_name(cfg):
+    taken = {t["name"] for t in cfg["wireguard"]["tunnels"]}
+    return next(n for n in ("wg%d" % i for i in range(100))
+                if n not in taken and wg_conf_owner(n) in (None, "legacy") and not wg_link_exists(n))
+
+
+def ipv6_disabled():
+    return (_read("/proc/sys/net/ipv6/conf/all/disable_ipv6") or "0").strip() == "1"
+
+
+def wg_module_ok():
+    if not MOCK and os.path.isdir("/sys/module/wireguard"):
+        return True
+    return sh(["modprobe", "-n", "-q", "wireguard"])[0] == 0
+
+
+def fmt_age(sec):
+    """Short duration for status texts: 45 s, 12 min, 3 h, 2 d."""
+    sec = int(sec)
+    return "%d s" % sec if sec < 90 else "%d min" % (sec // 60) if sec < 5400 else "%d h" % (sec // 3600) if sec < 172800 \
+        else "%d d" % (sec // 86400)
+
+
+def wg_managed_names(cfg, extra=()):
+    return {t["name"] for t in cfg["wireguard"]["tunnels"]} | set(extra)
 
 
 def wg_defaults(cfg):
@@ -3421,12 +3506,16 @@ def wg_defaults(cfg):
     ports = {t["port"] for t in cfg["wireguard"]["tunnels"]}
     nets = host_networks()
     pub = [n["ip"] for n in nets if n["public"]] or [n["ip"] for n in nets if n["wan"]]
-    return {"name": "wg%d" % len(cfg["wireguard"]["tunnels"]), "address": "%s/24" % next(sub.hosts()),
-            "port": next(p for p in range(51820, 52000) if p not in ports), "endpoint": pub[0] if pub else "",
-            "client_routes": [n["network"] for n in nets if not n["public"] and not n["wan"]]}
+    managed = wg_managed_names(cfg)
+    return {"name": wg_free_name(cfg), "address": "%s/24" % next(sub.hosts()),
+            "port": next(p for p in range(51820, 52000) if p not in ports and not wg_udp_port_user(p, "")),
+            "endpoint": pub[0] if pub else "",
+            "client_routes": [n["network"] for n in nets if not n["public"] and not n["wan"] and n["iface"] not in managed]}
 
 
-def validate_wg_tunnel(data, others, cfg, tid=None):
+def validate_wg_tunnel(data, others, cfg, tid=None, checks=True):
+    """checks=False (loading the saved config) only normalises: a running tunnel must never be dropped because its
+    own interface or port now shows up on the host."""
     t = {"id": tid or uuid.uuid4().hex[:8], "enabled": bool(data.get("enabled", True)), "nat": bool(data.get("nat", True))}
     t["name"] = str(data.get("name", "")).strip()
     if not WG_NAME_RE.match(t["name"]):
@@ -3451,6 +3540,9 @@ def validate_wg_tunnel(data, others, cfg, tid=None):
     t["dns"] = [x for x in _as_list(data.get("dns", [])) if x.strip()]
     if any(not _is_ip(x) for x in t["dns"]):
         raise ApiError("DNS servers must be IP addresses")
+    t["peers"] = []
+    if not checks:
+        return t
     for o in others:
         if o["name"] == t["name"]:
             raise ApiError("a tunnel named %s already exists" % t["name"])
@@ -3458,14 +3550,26 @@ def validate_wg_tunnel(data, others, cfg, tid=None):
             raise ApiError("port %d is used by tunnel %s" % (t["port"], o["name"]))
         if ipaddress.ip_interface(o["address"]).network.overlaps(itf.network):
             raise ApiError("%s overlaps tunnel %s" % (itf.network, o["name"]))
+    known = next((x for x in cfg["wireguard"]["tunnels"] if x["id"] == t["id"]), None)
+    if not known or known["name"] != t["name"]:  # a name new to pve-gateway: never take over someone else's interface
+        if not wg_owned_by(t["name"], t["id"]):
+            raise ApiError("/etc/wireguard/%s.conf exists and isn't managed by pve-gateway - pick another name" % t["name"])
+        if wg_conf_owner(t["name"]) is None and wg_link_exists(t["name"]):
+            raise ApiError("interface %s already exists on this host and isn't managed by pve-gateway - pick another name"
+                           % t["name"])
+    managed = wg_managed_names(cfg, [t["name"]] + [o["name"] for o in others])
     for n in host_networks():
-        if ipaddress.ip_network(n["network"]).overlaps(itf.network):
+        if n["iface"] not in managed and ipaddress.ip_network(n["network"]).overlaps(itf.network):
             raise ApiError("%s overlaps the host network on %s - pick another subnet" % (itf.network, n["iface"]))
-    t["peers"] = []
+    who = wg_udp_port_user(t["port"], known["name"] if known else t["name"])
+    if who:
+        raise ApiError("UDP port %d is already in use on this host (%s) - pick another port" % (t["port"], who))
     return t
 
 
-def validate_wg_peer(data, tunnel, pid=None):
+def validate_wg_peer(data, tunnel, pid=None, others=(), checks=True):
+    """others: the other tunnels (their networks and routes must not overlap this peer's).
+    checks=False when loading the saved config (see validate_wg_tunnel)."""
     p = {"id": pid or uuid.uuid4().hex[:8], "enabled": bool(data.get("enabled", True)), "psk": bool(data.get("psk", True))}
     p["name"] = str(data.get("name", "")).strip()
     if not p["name"] or not NAME_RE.match(p["name"]):
@@ -3484,7 +3588,8 @@ def validate_wg_peer(data, tunnel, pid=None):
             ip = ipaddress.IPv4Interface(addr if "/" in addr else addr + "/32").ip
         except ValueError:
             raise ApiError("address must be an IP in %s" % net)
-        if ip not in net or ip in taken or ip in (net.network_address, net.broadcast_address):
+        # loading the saved config (checks=False) keeps a peer even if its address no longer fits the tunnel
+        if checks and (ip not in net or ip in taken or ip in (net.network_address, net.broadcast_address)):
             raise ApiError("%s is not a free address in %s" % (ip, net))
     p["address"] = "%s/32" % ip
     p["allowed_ips"] = parse_networks(data.get("allowed_ips", [])) if p["kind"] == "site" else []
@@ -3505,12 +3610,59 @@ def validate_wg_peer(data, tunnel, pid=None):
     for o in tunnel["peers"]:
         if o["id"] != p["id"] and p["public_key"] and o["public_key"] == p["public_key"]:
             raise ApiError("this public key is already used by peer %s" % o["name"])
+    if checks:
+        wg_check_allowed_ips(p, tunnel, others)
     return p
 
 
+def wg_check_allowed_ips(p, tunnel, others):
+    """A site's networks become routes into the tunnel (wg-quick: ip route add <net> dev <tunnel>). Overlaps make that
+    fail (RTNETLINK answers: File exists -> wg-quick exits 2 and removes the interface) or take a network away from
+    the host, so they are refused here instead."""
+    tnet = ipaddress.ip_interface(tunnel["address"]).network
+    managed = {tunnel["name"]} | {o["name"] for o in others}
+    routes = None
+    for s in p["allowed_ips"]:
+        n = ipaddress.ip_network(s)
+        if n.version == 6:
+            if ipv6_disabled():
+                raise ApiError("%s is IPv6, but IPv6 is turned off on this host" % n)
+            continue
+        if n.prefixlen == 0:
+            raise ApiError("a site's networks can't include the default route (0.0.0.0/0) - list its LAN subnets")
+        if n.overlaps(tnet):
+            raise ApiError("%s overlaps the tunnel network %s" % (n, tnet))
+        for o in tunnel["peers"]:
+            if o["id"] != p["id"]:
+                for x in [o["address"]] + o["allowed_ips"]:
+                    if ipaddress.ip_network(x).version == 4 and n.overlaps(ipaddress.ip_network(x)):
+                        raise ApiError("%s overlaps %s of peer %s" % (n, x, o["name"]))
+        for ot in others:
+            if n.overlaps(ipaddress.ip_interface(ot["address"]).network):
+                raise ApiError("%s overlaps tunnel %s" % (n, ot["name"]))
+            for o in ot["peers"]:
+                for x in o["allowed_ips"]:
+                    if ipaddress.ip_network(x).version == 4 and n.overlaps(ipaddress.ip_network(x)):
+                        raise ApiError("%s overlaps %s of peer %s on tunnel %s" % (n, x, o["name"], ot["name"]))
+        for h in host_networks():
+            if h["iface"] not in managed and n.overlaps(ipaddress.ip_network(h["network"])):
+                raise ApiError("%s overlaps the host network %s on %s - routing it into the tunnel would cut it off"
+                               % (n, h["network"], h["iface"]))
+        if routes is None:
+            rc, out = sh(["ip", "-4", "route"])
+            routes = out.splitlines() if rc == 0 else []
+        for line in routes:
+            f = line.split()
+            dev = f[f.index("dev") + 1] if "dev" in f else ""
+            dst = f[0] if f and f[0] != "default" else ""
+            if dst and dev not in managed and ipaddress.ip_network(dst if "/" in dst else dst + "/32") == n:
+                raise ApiError("a route to %s already exists (dev %s) - wg-quick would fail with "
+                               "'RTNETLINK answers: File exists'" % (n, dev))
+
+
 def wg_server_conf(t):
-    out = ["# Generated by pve-gateway %s - managed in the web UI (VPN tab); changes here are overwritten." % VERSION,
-           "[Interface]", "Address = %s" % t["address"], "ListenPort = %d" % t["port"],
+    out = [WG_MARK + t["id"], "# Generated by pve-gateway %s - managed in the web UI (VPN tab); changes here are overwritten."
+           % VERSION, "[Interface]", "Address = %s" % t["address"], "ListenPort = %d" % t["port"],
            "PrivateKey = %s" % wg_secret(t["id"] + ".key")]
     for p in t["peers"]:
         if not p["enabled"] or not p["public_key"]:
@@ -3547,63 +3699,292 @@ def wg_client_conf(t, p):
     return "\n".join(out) + "\n"
 
 
-def wg_conf_path(t):
-    p = "/etc/wireguard/%s.conf" % t["name"]
-    return MOCK.path_for(p) if MOCK else p
-
-
 def wg_is_up(name):
     return sh(["wg", "show", name])[0] == 0
 
 
-def apply_wg(cfg, old=None):
-    """Write /etc/wireguard/<name>.conf (0600), bring tunnels up/down, sync peers without dropping sessions."""
-    if not cfg["wireguard"]["tunnels"] and not (old and old["wireguard"]["tunnels"]):
+def wg_unit(name):
+    return "wg-quick@%s" % name
+
+
+def wg_unit_state(name):
+    rc, out = sh(["systemctl", "is-active", wg_unit(name)])
+    lines = out.strip().splitlines()
+    return lines[-1].strip() if lines and not lines[-1].startswith("(") else ("active" if rc == 0 else "inactive")
+
+
+def wg_unit_settled(name):
+    """At boot systemd may be starting wg-quick@<name> right now: wait for it instead of starting it a second time
+    (that fails with "wg0 already exists")."""
+    st = wg_unit_state(name)
+    for _ in range(20):
+        if st not in ("activating", "deactivating", "reloading"):
+            break
+        time.sleep(0.5)
+        st = wg_unit_state(name)
+    return st
+
+
+def wg_journal(name):
+    rc, out = sh(["journalctl", "-u", wg_unit(name), "-n", "12", "--no-pager", "-o", "cat"])
+    return scrub(out).strip() if rc == 0 else ""
+
+
+def wg_write_conf(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def wg_record(name, ok, action, user, reason, error="", rollback=""):
+    WG_STATE[name] = {"t": time.time(), "ok": ok, "action": action, "error": scrub(error)[-500:], "rollback": rollback,
+                      "by": user, "reason": reason}
+    if ok:
+        WG_RECOVER.pop(name, None)
+    log("wireguard %s: %s %s (by %s, %s)%s%s" % (name, action, "done" if ok else "FAILED", user, reason,
+                                                ": " + scrub(error)[-300:] if error else "",
+                                                "; rollback: " + rollback if rollback else ""), "info" if ok else "error")
+
+
+def wg_diff(old, t):
+    """What changed in a tunnel, without keys (for the log)."""
+    if old is None:
+        return ["new tunnel %s %s UDP %d" % (t["name"], t["address"], t["port"])]
+    out = ["%s %s -> %s" % (k, old[k], t[k]) for k in ("name", "address", "port", "enabled", "nat", "endpoint", "dns",
+                                                         "client_routes") if old.get(k) != t.get(k)]
+    op, np_ = {p["id"]: p for p in old["peers"]}, {p["id"]: p for p in t["peers"]}
+    out += ["+peer %s" % np_[i]["name"] for i in np_ if i not in op]
+    out += ["-peer %s" % op[i]["name"] for i in op if i not in np_]
+    for i in set(op) & set(np_):
+        ch = [k for k in ("name", "address", "allowed_ips", "endpoint", "keepalive", "enabled") if op[i].get(k) != np_[i].get(k)]
+        if op[i].get("public_key") != np_[i].get("public_key"):
+            ch.append("public key")
+        if ch:
+            out.append("~peer %s (%s)" % (np_[i]["name"], ", ".join(ch)))
+    return out
+
+
+def wg_needs_restart(old, t):
+    """wg syncconf changes keys, port and peers; the address is wg-quick's part and needs a restart.
+    (The tunnel's DNS only goes into client configs.)"""
+    return old is None or old["address"] != t["address"]
+
+
+def wg_stop(name):
+    """Stop through systemd; an interface started outside it (older pve-gateway versions ran wg-quick up directly)
+    is taken down with wg-quick. Returns an error or None."""
+    if wg_unit_settled(name) in ("active", "failed"):
+        rc, out = run(["systemctl", "stop", wg_unit(name)], timeout=60)
+        if rc != 0:
+            return "systemctl stop %s failed: %s" % (wg_unit(name), scrub(out))
+    if wg_is_up(name):
+        rc, out = run(["wg-quick", "down", name], timeout=60)
+        if rc != 0:
+            return "wg-quick down %s failed: %s" % (name, scrub(out))
+    return None
+
+
+def wg_start(name, restart=False):
+    """Start (or restart) one tunnel through systemd, the single owner of the interface. Returns an error or None."""
+    st = wg_unit_settled(name)
+    if wg_is_up(name) and st != "active":  # running outside systemd: hand it over instead of failing on "already exists"
+        rc, out = run(["wg-quick", "down", name], timeout=60)
+        if rc != 0:
+            return "wg-quick down %s failed: %s" % (name, scrub(out))
+        st = "inactive"
+    if st == "failed":
+        run(["systemctl", "reset-failed", wg_unit(name)], check_only=True)
+    if st == "active" and not restart and wg_is_up(name):
+        return None  # already running: never start it twice
+    rc, out = run(["systemctl", "restart" if st == "active" else "start", wg_unit(name)], timeout=60)
+    if rc != 0 or not wg_is_up(name):
+        detail = wg_journal(name) or scrub(out)
+        return (detail or "the interface did not come up")[-600:]
+    return None
+
+
+def wg_sync(name):
+    """Apply peers / keys / port to a running interface without dropping sessions. Returns an error or None."""
+    rc, stripped = run(["wg-quick", "strip", name], check_only=True, secret=True)
+    if rc != 0 or "[Interface]" not in stripped:
+        return "wg-quick strip failed (exit %d): %s" % (rc, scrub(stripped)[-300:])
+    tmp = os.path.join(os.path.dirname(wg_conf_path(name)), ".%s.strip" % name)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(stripped + "\n")
+        rc, out = run(["wg", "syncconf", name, tmp], secret=True)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return None if rc == 0 else "wg syncconf failed (exit %d): %s" % (rc, scrub(out)[-300:])
+
+
+def wg_wanted_routes(t):
+    return {str(ipaddress.ip_network(x)) for p in t["peers"] if p["enabled"] and p["public_key"]
+            for x in [p["address"]] + p["allowed_ips"] if ipaddress.ip_network(x).version == 4}
+
+
+def wg_routes(name):
+    """IPv4 routes through the interface, without its own connected network."""
+    rc, out = sh(["ip", "-4", "route", "show", "dev", name])
+    res = set()
+    for line in out.splitlines() if rc == 0 else []:
+        f = line.split()
+        if f and "proto kernel" not in line and f[0] != "default":
+            res.add(str(ipaddress.ip_network(f[0] if "/" in f[0] else f[0] + "/32", strict=False)))
+    return res
+
+
+def wg_reconcile_routes(t):
+    """wg syncconf doesn't touch routes: add the AllowedIPs routes that are missing and drop the ones no peer has any
+    more - only on this tunnel's own interface. Returns an error or None."""
+    want, have = wg_wanted_routes(t), wg_routes(t["name"])
+    errs = []
+    for n in sorted(want - have):
+        rc, out = run(["ip", "-4", "route", "replace", n, "dev", t["name"]])
+        if rc != 0:
+            errs.append("route %s: %s" % (n, out))
+    for n in sorted(have - want):
+        rc, out = run(["ip", "-4", "route", "del", n, "dev", t["name"]])
+        if rc != 0:
+            errs.append("route %s: %s" % (n, out))
+    return "; ".join(errs) or None
+
+
+def wg_rollback(name, previous, was_up):
+    """Put back the config that was there before and bring the tunnel back to its previous state. Returns a status."""
+    path = wg_conf_path(name)
+    if previous is None:
+        err = wg_stop(name) if wg_is_up(name) else None
+        return "new tunnel, nothing to restore; its config stays in /etc/wireguard/%s.conf for inspection%s" % (
+            name, " (stop failed: %s)" % err if err else "")
+    wg_write_conf(path, previous)
+    if not was_up:
+        err = wg_stop(name) if wg_is_up(name) else None
+        return "previous config restored, the tunnel stays down as before" + (" (stop failed: %s)" % err if err else "")
+    err = wg_sync(name) if wg_is_up(name) else wg_start(name)
+    if err:
+        return "previous config restored, but the tunnel did not come back: %s" % err[-300:]
+    return "previous config restored and the tunnel is up again"
+
+
+def wg_apply_one(t, old, user, reason):
+    """Bring one tunnel to the wanted state, touching it only if something changed. Returns an error or None."""
+    name, path = t["name"], wg_conf_path(t)
+    if not wg_owned_by(name, t["id"]):
+        err = "/etc/wireguard/%s.conf isn't managed by pve-gateway - not touching it (rename the tunnel)" % name
+        wg_record(name, False, "apply", user, reason, err)
+        return "WireGuard %s: %s" % (name, err)
+    text, current = wg_server_conf(t), _read(path)
+    up = wg_is_up(name)
+    if DRY_RUN:
+        log("[dry-run] wireguard %s: would %s (%s)" % (name, "update" if current != text else "keep", ", ".join(wg_diff(old, t))))
+        return None
+    if not t["enabled"]:
+        if current != text:
+            wg_write_conf(path, text)
+        if up or wg_unit_state(name) == "active":
+            err = wg_stop(name)
+            wg_record(name, not err, "stop", user, reason, err or "")
+            if err:
+                return "WireGuard %s: %s" % (name, err)
+        run(["systemctl", "disable", wg_unit(name)], check_only=True)
+        return None
+    if current == text and up:  # unchanged and running: never restart it
+        err = wg_reconcile_routes(t)
+        if err:
+            log("wireguard %s: %s" % (name, err), "warn")
+        return None
+    if not wg_module_ok():
+        err = "the wireguard kernel module is not available - run: modprobe wireguard (and check the running kernel)"
+        wg_record(name, False, "start", user, reason, err)
+        return "WireGuard %s: %s" % (name, err)
+    if current is not None and current != text:
+        wg_write_conf(path + ".prev", current)  # kept for a manual look as well as for the rollback below
+    wg_write_conf(path, text)
+    action = "restart" if up and wg_needs_restart(old, t) else "sync" if up else "start"
+    if action == "sync":
+        err = wg_sync(name)
+        untouched = bool(err) and err.startswith("wg-quick strip")  # syncconf never ran: the tunnel kept running as it was
+        err = err or wg_reconcile_routes(t)
+    else:
+        err, untouched = wg_start(name, restart=up), False
+    diff = ", ".join(wg_diff(old, t))
+    if err and untouched:
+        wg_write_conf(path, current)
+        rb = "previous config restored; the running tunnel was not changed"
+        wg_record(name, False, action + (" (%s)" % diff if diff else ""), user, reason, err, rb)
+        return "WireGuard %s: %s - %s" % (name, err[-300:], rb)
+    if err:
+        rb = wg_rollback(name, current, up)
+        wg_record(name, False, action + (" (%s)" % diff if diff else ""), user, reason, err, rb)
+        return "WireGuard %s: %s - %s" % (name, err[-300:], rb)
+    rc, out = run(["systemctl", "enable", wg_unit(name)], check_only=True)  # comes back after a reboot
+    if rc != 0:
+        log("wireguard %s: systemctl enable failed: %s" % (name, out), "warn")
+    wg_record(name, True, action + (" (%s)" % diff if diff else ""), user, reason)
+    return None
+
+
+def wg_remove(t, user, why):
+    """Stop a tunnel pve-gateway no longer has and set its config aside. Unmanaged ones are never touched."""
+    name = t["name"]
+    if not wg_owned_by(name, t["id"]):
+        log("wireguard %s: not removing it - /etc/wireguard/%s.conf isn't managed by pve-gateway" % (name, name), "warn")
+        return None
+    err = wg_stop(name)
+    if err:
+        wg_record(name, False, "remove", user, why, err, "its config is kept")
+        return "WireGuard %s: could not stop it: %s" % (name, err)
+    run(["systemctl", "disable", wg_unit(name)], check_only=True)
+    path = wg_conf_path(name)
+    if os.path.exists(path):
+        os.replace(path, path + ".removed")  # 0600, out of wg-quick's way, recoverable by hand
+    if os.path.exists(path + ".prev"):
+        os.remove(path + ".prev")
+    wg_record(name, True, "remove (interface deleted: %s)" % why, user, why)
+    return None
+
+
+def apply_wg(cfg, old=None, user="system", reason="config change", only=None):
+    """Write /etc/wireguard/<name>.conf (0600) and bring each tunnel to its wanted state through systemd.
+    Tunnels are independent: one that fails is rolled back and reported, the others are still applied.
+    Peer changes are synced in place (sessions stay up). With old given, tunnels that are the same in both are not
+    touched at all; without it (startup) every tunnel is checked, and running unchanged ones are left alone.
+    only: apply just these tunnel ids, changed or not (auto-recovery). Returns an error string or None."""
+    new_ts = cfg["wireguard"]["tunnels"]
+    old_ts = (old or {}).get("wireguard", {}).get("tunnels", [])
+    if not new_ts and not old_ts:
         return None
     if not wg_installed():
         return "wireguard-tools is not installed - click Install or run: apt install wireguard-tools"
-    names = {t["name"] for t in cfg["wireguard"]["tunnels"]}
-    for t in (old or {}).get("wireguard", {}).get("tunnels", []):
-        if t["name"] not in names:  # tunnel removed
-            if wg_is_up(t["name"]):
-                run(["wg-quick", "down", t["name"]])
-            run(["systemctl", "disable", "wg-quick@%s" % t["name"]])
+    with WG_LOCK:
+        errors, old_by, new_by = [], {t["id"]: t for t in old_ts}, {t["id"]: t for t in new_ts}
+        if only is None:
+            for ot in old_ts:
+                nt = new_by.get(ot["id"])
+                if not nt or nt["name"] != ot["name"]:
+                    err = wg_remove(ot, user, "tunnel deleted" if not nt else "renamed to %s" % nt["name"])
+                    if err:
+                        errors.append(err)
+        for t in new_ts:
+            if only is not None and t["id"] not in only:
+                continue
+            if only is None and old is not None and old_by.get(t["id"]) == t:
+                continue  # unchanged: a change to another tunnel (or to DHCP / NAT / nginx / firewall) never touches it
             try:
-                os.remove(wg_conf_path(t))
-            except OSError:
-                pass
-    for t in cfg["wireguard"]["tunnels"]:
-        if DRY_RUN:
-            log("[dry-run] would write %s" % wg_conf_path(t))
-            continue
-        path = wg_conf_path(t)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(wg_server_conf(t))
-        os.replace(path + ".tmp", path)
-        up = wg_is_up(t["name"])
-        if t["enabled"]:
-            if up:  # reload peers in place: established sessions keep running
-                rc, stripped = run(["wg-quick", "strip", t["name"]], check_only=True)
-                tmp = os.path.join(os.path.dirname(path), ".%s.strip" % t["name"])
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(stripped + "\n")
-                rc, out = run(["wg", "syncconf", t["name"], tmp])
-                os.remove(tmp)
-            else:
-                rc, out = run(["wg-quick", "up", t["name"]])
-            if rc != 0:
-                return "WireGuard %s: %s" % (t["name"], out[-300:])
-            run(["systemctl", "enable", "wg-quick@%s" % t["name"]])
-        else:
-            if up:
-                run(["wg-quick", "down", t["name"]])
-            run(["systemctl", "disable", "wg-quick@%s" % t["name"]])
-    log("wireguard: %s" % ", ".join("%s %s (%d peers)" % (t["name"], "up" if t["enabled"] else "down", len(t["peers"]))
-                                    for t in cfg["wireguard"]["tunnels"]) or "no tunnels")
-    return None
+                err = wg_apply_one(t, old_by.get(t["id"]), user, reason)
+            except OSError as e:
+                err = "WireGuard %s: %s" % (t["name"], e)
+                wg_record(t["name"], False, "apply", user, reason, str(e))
+            if err:
+                errors.append(err)
+        return "; ".join(errors) or None
 
 
 def wg_status(t):
@@ -3620,6 +4001,86 @@ def wg_status(t):
     return res
 
 
+def wg_health(t):
+    """[{"name", "status", "detail"}] for one tunnel. A missing handshake is only information: peers that are offline
+    are normal, and never a reason to restart a working tunnel."""
+    name, res = t["name"], []
+
+    def add(item, status, detail=""):
+        res.append({"name": item, "status": status, "detail": detail})
+    owner = wg_conf_owner(name)
+    add("config file", "ok" if owner in (t["id"], "legacy") else "fail",
+        "/etc/wireguard/%s.conf" % name if owner in (t["id"], "legacy") else
+        "missing - save the tunnel again to rewrite it" if owner is None else "not managed by pve-gateway")
+    if t["enabled"]:
+        rc, link = sh(["ip", "-o", "link", "show", "dev", name])
+        if rc != 0:
+            add("interface", "fail", "missing - check the last apply below and: journalctl -u wg-quick@%s" % name)
+        else:
+            flags = re.search(r"<([^>]*)>", link)
+            admin = flags and "UP" in flags.group(1).split(",")
+            add("interface", "ok" if admin else "fail", "up" if admin else "administratively down - run: ip link set %s up" % name)
+            port = wg_listen_port(name)
+            add("listen port", "ok" if port == t["port"] else "fail", "UDP %d" % t["port"] if port == t["port"] else
+                "listening on %s, expected %d - save the tunnel again" % (port, t["port"]))
+            missing = wg_wanted_routes(t) - wg_routes(name)
+            add("routes", "fail" if missing else "ok", "missing: %s - save the tunnel again" % ", ".join(sorted(missing))
+                if missing else "%d route(s) into the tunnel" % len(wg_wanted_routes(t)))
+            stt = wg_status(t)
+            online = sum(1 for x in stt["peers"].values() if x["online"])
+            add("handshakes", "info", "%d/%d peers with a handshake in the last 3 minutes" % (online, len(t["peers"])))
+        unit = wg_unit_state(name)
+        add("systemd unit", "ok" if unit == "active" else "warn", "wg-quick@%s %s" % (name, unit))
+    else:
+        add("state", "info", "disabled")
+    last = WG_STATE.get(name)
+    if last:
+        add("last apply", "ok" if last["ok"] else "fail", "%s %s ago by %s (%s)%s%s" % (
+            last["action"], fmt_age(time.time() - last["t"]), last["by"], last["reason"],
+            " - " + last["error"] if last["error"] else "", " - rollback: " + last["rollback"] if last["rollback"] else ""))
+    r = WG_RECOVER.get(name)
+    if r and r["tries"]:
+        add("auto-recovery", "fail" if r["gave_up"] else "warn", "gave up after %d attempts in 24 h - fix the cause, then "
+            "save the tunnel" % len(r["tries"]) if r["gave_up"] else "%d attempt(s) in 24 h, next in %s"
+            % (len(r["tries"]), fmt_age(max(0, r["next"] - time.time()))))
+    return res
+
+
+def wg_recover_tick():
+    """Watchdog: bring back an enabled tunnel whose interface vanished, with a growing pause between tries and a daily
+    limit - never a restart loop, and never because of missing handshakes."""
+    cfg = STATE["cfg"]
+    if not cfg["wireguard"].get("auto_recover") or DRY_RUN:
+        return
+    now = time.time()
+    for t in cfg["wireguard"]["tunnels"]:
+        if not t["enabled"]:
+            continue
+        name = t["name"]
+        r = WG_RECOVER.setdefault(name, {"tries": [], "next": 0, "gave_up": False})
+        if wg_is_up(name) or wg_unit_state(name) in ("activating", "deactivating", "reloading"):
+            continue
+        r["tries"] = [x for x in r["tries"] if now - x < 86400]
+        if r["gave_up"] or now < r["next"]:
+            continue
+        if len(r["tries"]) >= WG_RECOVER_MAX:
+            r["gave_up"] = True
+            log("wireguard %s: auto-recovery gave up after %d attempts in 24 h" % (name, len(r["tries"])), "error")
+            send_alert("WireGuard %s is down" % name, "Auto-recovery gave up after %d attempts in 24 hours. "
+                       "Check: journalctl -u wg-quick@%s" % (len(r["tries"]), name))
+            continue
+        if not WG_LOCK.acquire(blocking=False):  # someone is changing WireGuard right now
+            continue
+        try:
+            r["tries"].append(now)
+            r["next"] = now + WG_RECOVER_DELAYS[min(len(r["tries"]) - 1, len(WG_RECOVER_DELAYS) - 1)]
+            apply_wg(cfg, cfg, "watchdog", "auto-recovery: interface %s is down" % name, only={t["id"]})
+            if name in WG_RECOVER:  # still failing (a success clears it)
+                WG_RECOVER[name] = r
+        finally:
+            WG_LOCK.release()
+
+
 def wg_install():
     if WG_JOB.get("state") == "pending":
         return
@@ -3633,20 +4094,27 @@ def wg_install():
     threading.Thread(target=job, daemon=True).start()
 
 
-def wg_save(new, old, user, what):
-    """Apply WireGuard + the iptables side (NAT / forwarding / firewall port), then save."""
+def wg_save(new, old, user, what, forget=()):
+    """Apply WireGuard + the iptables side (NAT / forwarding / firewall port), then save. Keys of removed tunnels /
+    peers (forget) are deleted only after everything worked, so a rollback still has them."""
     with LOCK:
-        err = apply_wg(new, old)
+        err = apply_wg(new, old, user, what)
         if err:
-            apply_wg(old, new)
-            raise ApiError(err, 500)
+            rb = apply_wg(old, new, user, "rollback after failed: " + what)
+            raise ApiError(err + (" (rolling back the other tunnels also failed: %s)" % rb if rb else ""), 500)
         err = apply_rules(new)
         if not err and new["firewall"]["enabled"]:
             err = apply_fw(new)
         if err:
+            apply_wg(old, new, user, "rollback after failed: " + what)
+            apply_rules(old)
+            if old["firewall"]["enabled"]:
+                apply_fw(old)
             raise ApiError(err, 500)
         save_config(new)
         STATE["cfg"] = new
+        for name in forget:
+            wg_forget(name)
     log("%s %s" % (user, what))
 
 
@@ -4425,10 +4893,10 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                     _write_secret_file(p, data)
             apply_rules(old)
             apply_nginx(old)
-            apply_wg(old, new)
+            apply_wg(old, new, user, "rollback of a failed restore")
             if old["fail2ban"]["managed"] or new["fail2ban"]["managed"]:
                 apply_f2b(old)
-        err = apply_rules(new) or apply_nginx(new) or apply_wg(new, old)
+        err = apply_rules(new) or apply_nginx(new) or apply_wg(new, old, user, "restore of backup %s" % name)
         if not err and (old["fail2ban"] != new["fail2ban"]):
             err = apply_f2b(new)
         if err:
@@ -4758,9 +5226,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/wireguard" and method == "GET":
             tunnels = []
             for t in cfg["wireguard"]["tunnels"]:
-                tunnels.append(dict(t, status=wg_status(t), peers=[dict(p, has_key=bool(wg_secret(p["id"] + ".key")))
-                                                                   for p in t["peers"]]))
-            return self.send(200, {"installed": wg_installed(), "job": WG_JOB, "tunnels": tunnels, "defaults": wg_defaults(cfg)})
+                tunnels.append(dict(t, status=wg_status(t), health=wg_health(t),
+                                    peers=[dict(p, has_key=bool(wg_secret(p["id"] + ".key"))) for p in t["peers"]]))
+            return self.send(200, {"installed": wg_installed(), "job": WG_JOB, "tunnels": tunnels, "defaults": wg_defaults(cfg),
+                                   "auto_recover": bool(cfg["wireguard"].get("auto_recover"))})
+        if path == "/api/wireguard/settings" and method == "PUT":
+            with LOCK:
+                new = dict(STATE["cfg"], wireguard=dict(STATE["cfg"]["wireguard"],
+                                                        auto_recover=bool(self.body().get("auto_recover"))))
+                save_config(new)
+                STATE["cfg"] = new
+            log("%s turned WireGuard auto-recovery %s" % (user, "on" if new["wireguard"]["auto_recover"] else "off"))
+            return self.send(200, {"ok": True})
         if path == "/api/wireguard/install" and method == "POST":
             wg_install()
             return self.send(200, {"ok": True})
@@ -5192,11 +5669,24 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(200, {"ok": True, "cert": want})
 
     def wireguard_api(self, method, path, tid, pid, config, user):
+        with LOCK:  # validate -> apply -> save as one step: two edits at once can't overwrite each other
+            return self._wireguard_api(method, path, tid, pid, config, user)
+
+    def _wireguard_api(self, method, path, tid, pid, config, user):
         cfg = STATE["cfg"]
         tunnels = json.loads(json.dumps(cfg["wireguard"]["tunnels"]))
         t = next((x for x in tunnels if x["id"] == tid), None) if tid else None
         if tid and not t:
             raise ApiError("tunnel not found", 404)
+        forget, created = [], []  # key files to delete after success / to clean up after a failure
+
+        def save(what):
+            try:
+                wg_save(dict(cfg, wireguard=dict(cfg["wireguard"], tunnels=tunnels)), cfg, user, what, forget)
+            except ApiError:
+                for k in created:
+                    wg_forget(k)
+                raise
         if "/peers" not in path:  # tunnel itself
             if method == "POST" and not tid:
                 if not wg_installed():
@@ -5204,22 +5694,26 @@ class Handler(BaseHTTPRequestHandler):
                 new_t = validate_wg_tunnel(self.body(), tunnels, cfg)
                 priv, new_t["public_key"] = wg_genkey()
                 wg_secret(new_t["id"] + ".key", priv)
+                created.append(new_t["id"] + ".key")
                 tunnels.append(new_t)
                 what = "created WireGuard tunnel %s" % new_t["name"]
             elif method == "PUT" and t:
                 upd = validate_wg_tunnel(dict(t, **self.body()), [x for x in tunnels if x["id"] != tid], cfg, tid)
+                net = ipaddress.ip_interface(upd["address"]).network
+                out = [p for p in t["peers"] if ipaddress.ip_interface(p["address"]).ip not in net]
+                if out:  # they would lose their VPN address (and older versions dropped the whole tunnel on restart)
+                    raise ApiError("the peers %s have addresses outside %s - keep the subnet, or remove those peers first"
+                                   % (", ".join("%s (%s)" % (p["name"], p["address"].replace("/32", "")) for p in out[:5]), net))
                 upd.update(public_key=t["public_key"], peers=t["peers"])
                 tunnels[tunnels.index(t)] = upd
                 what = "changed WireGuard tunnel %s" % upd["name"]
             elif method == "DELETE" and t:
                 tunnels.remove(t)
-                for x in [t] + t["peers"]:
-                    wg_forget(x["id"] + ".key")
-                    wg_forget(x["id"] + ".psk")
+                forget += [x["id"] + ext for x in [t] + t["peers"] for ext in (".key", ".psk")]
                 what = "deleted WireGuard tunnel %s" % t["name"]
             else:
                 raise ApiError("method not allowed", 405)
-            wg_save(dict(cfg, wireguard={"tunnels": tunnels}), cfg, user, what)
+            save(what)
             return self.send(200, {"ok": True})
         if not t:
             raise ApiError("tunnel not found", 404)
@@ -5233,32 +5727,34 @@ class Handler(BaseHTTPRequestHandler):
             fname = re.sub(r"[^A-Za-z0-9_.-]+", "-", peer["name"]).strip("-")[:30] or "peer"
             return self.send(200, conf, "text/plain", headers=[("Content-Disposition", 'attachment; filename="%s.conf"' % fname)])
         result = {"ok": True}
+        others = [x for x in tunnels if x["id"] != t["id"]]
         if method == "POST" and not pid:
-            np_ = validate_wg_peer(self.body(), t)
+            np_ = validate_wg_peer(self.body(), t, others=others)
             if np_["kind"] == "device":
                 priv, np_["public_key"] = wg_genkey()
                 wg_secret(np_["id"] + ".key", priv)
+                created.append(np_["id"] + ".key")
             if np_["psk"]:
-                rc, psk = run(["wg", "genpsk"], check_only=True)
+                rc, psk = run(["wg", "genpsk"], check_only=True, secret=True)
                 if rc == 0 and WG_KEY_RE.match(psk.strip()):
                     wg_secret(np_["id"] + ".psk", psk.strip())
+                    created.append(np_["id"] + ".psk")
             t["peers"].append(np_)
             what, peer = "added WireGuard peer %s to %s" % (np_["name"], t["name"]), np_
         elif method == "PUT" and peer:
             body = self.body()
-            upd = validate_wg_peer(dict(peer, **body), t, pid)
+            upd = validate_wg_peer(dict(peer, **body), t, pid, others=others)
             if upd["kind"] == "device":
                 upd["public_key"] = peer["public_key"]
             t["peers"][t["peers"].index(peer)] = upd
             what, peer = "changed WireGuard peer %s" % upd["name"], upd
         elif method == "DELETE" and peer:
             t["peers"].remove(peer)
-            wg_forget(peer["id"] + ".key")
-            wg_forget(peer["id"] + ".psk")
+            forget += [peer["id"] + ".key", peer["id"] + ".psk"]
             what, peer = "removed WireGuard peer %s" % peer["name"], None
         else:
             raise ApiError("method not allowed", 405)
-        wg_save(dict(cfg, wireguard={"tunnels": tunnels}), cfg, user, what)
+        save(what)
         if peer and method == "POST" and peer["kind"] == "device":
             result["config"] = wg_client_conf(t, peer)
             result["peer"] = peer["id"]
@@ -5476,8 +5972,8 @@ def cert_reloader(ctx, cert, key):
 def serve(cfg):
     apply_rules()
     apply_nginx()
-    if cfg["wireguard"]["tunnels"]:
-        err = apply_wg(cfg)
+    if cfg["wireguard"]["tunnels"]:  # running, unchanged tunnels are left alone (systemd may have started them)
+        err = apply_wg(cfg, None, "system", "startup")
         if err:
             log(err, "error")
     if cfg["firewall"]["enabled"] and cfg["firewall"]["backend"] == "custom":
@@ -6871,7 +7367,7 @@ I18N = {
     "{0} → https://{1}:{2}. nginx is reloaded and a certificate is requested if needed.": ["{0} → https://{1}:{2}. nginx перезагружается, при необходимости запрашивается сертификат.", "{0} → https://{1}:{2}. nginx qayta yuklanadi va kerak boʻlsa sertifikat soʻraladi."],
     "{0} → https://{1}:{2}. nginx is reloaded.": ["{0} → https://{1}:{2}. nginx перезагружается.", "{0} → https://{1}:{2}. nginx qayta yuklanadi."],
     "{0}, UDP {1} (disabled).": ["{0}, UDP {1} (выключено).", "{0}, UDP {1} (oʻchirilgan)."],
-    "{0}, UDP {1}. The tunnel is (re)started; connected peers stay connected.": ["{0}, UDP {1}. Туннель (пере)запускается; подключённые узлы остаются на связи.", "{0}, UDP {1}. Tunnel (qayta) ishga tushiriladi; ulangan tugunlar ulanganicha qoladi."],
+    "{0}, UDP {1}. Only an address change restarts the tunnel; other changes are applied while it runs.": ["{0}, UDP {1}. Туннель перезапускается только при смене адреса; остальные изменения применяются на работающем туннеле.", "{0}, UDP {1}. Tunnel faqat manzil oʻzgarganda qayta ishga tushadi; boshqa oʻzgarishlar ishlab turgan tunnelda qoʻllanadi."],
     "{0}. Needs: apt install {1}": ["{0}. Требуется: apt install {1}", "{0}. Kerak: apt install {1}"],
     "{0}. The current state is saved first, so you can undo it.": ["{0}. Сначала сохраняется текущее состояние, поэтому это можно отменить.", "{0}. Avval joriy holat saqlanadi, shuning uchun buni bekor qilish mumkin."],
     "{0}: a duration like 10m, 1h, 1d (or -1 = forever for the ban time)": ["{0}: длительность вида 10m, 1h, 1d (или -1 = навсегда для времени бана)", "{0}: 10m, 1h, 1d kabi davomiylik (yoki bloklash vaqti uchun -1 = abadiy)"],
@@ -6965,6 +7461,58 @@ I18N = {
     "update nginx (no configuration workaround)": ["обновите nginx (обойти настройками нельзя)", "nginx ni yangilang (sozlamalar bilan chetlab oʻtib boʻlmaydi)"],
     "update nginx, or turn TLS session tickets off in Settings > Domains (nginx)": ["обновите nginx или выключите TLS session tickets в Настройки > Домены (nginx)", "nginx ni yangilang yoki Sozlamalar > Domenlar (nginx) da TLS session tickets ni oʻchiring"],
     "update nginx (affects domains with an HTTPS upstream)": ["обновите nginx (затрагивает домены с HTTPS-бэкендом)", "nginx ni yangilang (HTTPS upstream boʻlgan domenlarga taʼsir qiladi)"],
+    # WireGuard lifecycle and health
+    "/etc/wireguard/{0}.conf exists and isn't managed by pve-gateway - pick another name": ["/etc/wireguard/{0}.conf уже существует и не управляется pve-gateway - выберите другое имя", "/etc/wireguard/{0}.conf mavjud va pve-gateway tomonidan boshqarilmaydi - boshqa nom tanlang"],
+    "interface {0} already exists on this host and isn't managed by pve-gateway - pick another name": ["интерфейс {0} уже есть на этом хосте и не управляется pve-gateway - выберите другое имя", "{0} interfeysi bu xostda allaqachon bor va pve-gateway tomonidan boshqarilmaydi - boshqa nom tanlang"],
+    "UDP port {0} is already in use on this host ({1}) - pick another port": ["UDP-порт {0} уже занят на этом хосте ({1}) - выберите другой порт", "UDP {0} porti bu xostda allaqachon band ({1}) - boshqa port tanlang"],
+    "another socket (a WireGuard interface or a kernel service)": ["другой сокет (интерфейс WireGuard или служба ядра)", "boshqa soket (WireGuard interfeysi yoki yadro xizmati)"],
+    "{0} is IPv6, but IPv6 is turned off on this host": ["{0} - это IPv6, но IPv6 на этом хосте выключен", "{0} - bu IPv6, lekin bu xostda IPv6 oʻchirilgan"],
+    "a site's networks can't include the default route (0.0.0.0/0) - list its LAN subnets": ["сети площадки не могут включать маршрут по умолчанию (0.0.0.0/0) - перечислите её локальные подсети", "sayt tarmoqlari standart marshrutni (0.0.0.0/0) oʻz ichiga ololmaydi - uning LAN quyi tarmoqlarini sanab bering"],
+    "{0} overlaps the tunnel network {1}": ["{0} пересекается с сетью туннеля {1}", "{0} tunnel tarmogʻi {1} bilan kesishadi"],
+    "{0} overlaps {1} of peer {2}": ["{0} пересекается с {1} пира {2}", "{0} {2} peerining {1} tarmogʻi bilan kesishadi"],
+    "{0} overlaps {1} of peer {2} on tunnel {3}": ["{0} пересекается с {1} пира {2} в туннеле {3}", "{0} {3} tunnelidagi {2} peerining {1} tarmogʻi bilan kesishadi"],
+    "{0} overlaps the host network {1} on {2} - routing it into the tunnel would cut it off": ["{0} пересекается с сетью хоста {1} на {2} - маршрут в туннель отрезал бы её", "{0} {2} dagi {1} xost tarmogʻi bilan kesishadi - uni tunnelga yoʻnaltirish bu tarmoqni uzib qoʻyadi"],
+    "a route to {0} already exists (dev {1}) - wg-quick would fail with 'RTNETLINK answers: File exists'": ["маршрут в {0} уже существует (dev {1}) - wg-quick завершился бы с ошибкой 'RTNETLINK answers: File exists'", "{0} ga marshrut allaqachon bor (dev {1}) - wg-quick 'RTNETLINK answers: File exists' xatosi bilan toʻxtardi"],
+    "the peers {0} have addresses outside {1} - keep the subnet, or remove those peers first": ["у пиров {0} адреса вне {1} - оставьте подсеть или сначала удалите этих пиров", "{0} peerlarining manzillari {1} dan tashqarida - quyi tarmoqni oʻzgartirmang yoki avval bu peerlarni oʻchiring"],
+    "WireGuard {0}: {1} - {2}": ["WireGuard {0}: {1} - {2}", "WireGuard {0}: {1} - {2}"],
+    "WireGuard {0}: could not stop it: {1}": ["WireGuard {0}: не удалось остановить: {1}", "WireGuard {0}: toʻxtatib boʻlmadi: {1}"],
+    "{0} (rolling back the other tunnels also failed: {1})": ["{0} (откат остальных туннелей тоже не удался: {1})", "{0} (boshqa tunnellarni orqaga qaytarish ham bajarilmadi: {1})"],
+    "/etc/wireguard/{0}.conf isn't managed by pve-gateway - not touching it (rename the tunnel)": ["/etc/wireguard/{0}.conf не управляется pve-gateway - файл не трогаем (переименуйте туннель)", "/etc/wireguard/{0}.conf pve-gateway tomonidan boshqarilmaydi - unga tegilmaydi (tunnel nomini oʻzgartiring)"],
+    "the wireguard kernel module is not available - run: modprobe wireguard (and check the running kernel)": ["модуль ядра wireguard недоступен - выполните: modprobe wireguard (и проверьте работающее ядро)", "wireguard yadro moduli mavjud emas - bajaring: modprobe wireguard (va ishlayotgan yadroni tekshiring)"],
+    "previous config restored; the running tunnel was not changed": ["предыдущая конфигурация восстановлена; работающий туннель не изменялся", "oldingi konfiguratsiya tiklandi; ishlab turgan tunnel oʻzgartirilmadi"],
+    "previous config restored and the tunnel is up again": ["предыдущая конфигурация восстановлена, туннель снова работает", "oldingi konfiguratsiya tiklandi va tunnel yana ishlayapti"],
+    "previous config restored, but the tunnel did not come back: {0}": ["предыдущая конфигурация восстановлена, но туннель не поднялся: {0}", "oldingi konfiguratsiya tiklandi, lekin tunnel qayta ishga tushmadi: {0}"],
+    "previous config restored, the tunnel stays down as before": ["предыдущая конфигурация восстановлена, туннель остаётся выключенным, как и был", "oldingi konfiguratsiya tiklandi, tunnel avvalgidek oʻchiq qoladi"],
+    "new tunnel, nothing to restore; its config stays in /etc/wireguard/{0}.conf for inspection": ["новый туннель, восстанавливать нечего; его конфигурация оставлена в /etc/wireguard/{0}.conf для проверки", "yangi tunnel, tiklanadigan narsa yoʻq; uning konfiguratsiyasi tekshirish uchun /etc/wireguard/{0}.conf da qoldirildi"],
+    "wg-quick strip failed (exit {0}): {1}": ["wg-quick strip завершился с ошибкой (код {0}): {1}", "wg-quick strip bajarilmadi (kod {0}): {1}"],
+    "wg syncconf failed (exit {0}): {1}": ["wg syncconf завершился с ошибкой (код {0}): {1}", "wg syncconf bajarilmadi (kod {0}): {1}"],
+    "the interface did not come up": ["интерфейс не поднялся", "interfeys ishga tushmadi"],
+    "config file": ["файл конфигурации", "konfiguratsiya fayli"],
+    "interface": ["интерфейс", "interfeys"],
+    "listen port": ["порт", "port"],
+    "routes": ["маршруты", "marshrutlar"],
+    "handshakes": ["рукопожатия", "handshake lar"],
+    "systemd unit": ["юнит systemd", "systemd unit"],
+    "auto-recovery": ["автовосстановление", "avtotiklash"],
+    "missing - save the tunnel again to rewrite it": ["отсутствует - сохраните туннель ещё раз, чтобы записать его заново", "yoʻq - qayta yozish uchun tunnelni yana saqlang"],
+    "not managed by pve-gateway": ["не управляется pve-gateway", "pve-gateway tomonidan boshqarilmaydi"],
+    "missing - check the last apply below and: journalctl -u wg-quick@{0}": ["отсутствует - смотрите последнее применение ниже и: journalctl -u wg-quick@{0}", "yoʻq - quyidagi oxirgi qoʻllashni va journalctl -u wg-quick@{0} ni tekshiring"],
+    "administratively down - run: ip link set {0} up": ["выключен администратором - выполните: ip link set {0} up", "maʼmuriy oʻchirilgan - bajaring: ip link set {0} up"],
+    "listening on {0}, expected {1} - save the tunnel again": ["слушает {0}, ожидается {1} - сохраните туннель ещё раз", "{0} ni tinglayapti, {1} kutilgan - tunnelni yana saqlang"],
+    "missing: {0} - save the tunnel again": ["отсутствуют: {0} - сохраните туннель ещё раз", "yoʻq: {0} - tunnelni yana saqlang"],
+    "{0} route(s) into the tunnel": ["маршрутов в туннель: {0}", "tunnelga {0} ta marshrut"],
+    "{0}/{1} peers with a handshake in the last 3 minutes": ["пиров с рукопожатием за последние 3 минуты: {0}/{1}", "oxirgi 3 daqiqada handshake qilgan peerlar: {0}/{1}"],
+    "wg-quick@{0} {1}": ["wg-quick@{0} {1}", "wg-quick@{0} {1}"],
+    "{0} {1} ago by {2} ({3})": ["{0} {1} назад, {2} ({3})", "{0} {1} oldin, {2} ({3})"],
+    "{0} {1} ago by {2} ({3}) - {4}": ["{0} {1} назад, {2} ({3}) - {4}", "{0} {1} oldin, {2} ({3}) - {4}"],
+    "{0} {1} ago by {2} ({3}) - {4} - rollback: {5}": ["{0} {1} назад, {2} ({3}) - {4} - откат: {5}", "{0} {1} oldin, {2} ({3}) - {4} - orqaga qaytarish: {5}"],
+    "gave up after {0} attempts in 24 h - fix the cause, then save the tunnel": ["остановлено после {0} попыток за 24 ч - устраните причину и сохраните туннель", "24 soatda {0} urinishdan keyin toʻxtatildi - sababini tuzating, soʻng tunnelni saqlang"],
+    "{0} attempt(s) in 24 h, next in {1}": ["попыток за 24 ч: {0}, следующая через {1}", "24 soatda {0} ta urinish, keyingisi {1} dan keyin"],
+    "Bring a tunnel back automatically if its interface disappears": ["Автоматически поднимать туннель, если его интерфейс пропал", "Interfeysi yoʻqolsa, tunnelni avtomatik qayta ishga tushirish"],
+    "Only a missing or stopped interface is restarted - never because peers are offline. Pauses of 1, 5, 15 and 60 minutes between tries, at most 6 tries a day, then an alert.": ["Перезапускается только пропавший или остановленный интерфейс - никогда из-за того, что пиры не в сети. Паузы между попытками 1, 5, 15 и 60 минут, не больше 6 попыток в сутки, затем оповещение.", "Faqat yoʻqolgan yoki toʻxtagan interfeys qayta ishga tushiriladi - peerlar oflayn boʻlgani uchun hech qachon. Urinishlar orasida 1, 5, 15 va 60 daqiqa tanaffus, sutkasiga koʻpi bilan 6 urinish, soʻng ogohlantirish."],
+    "automatic recovery of WireGuard tunnels": ["автовосстановление туннелей WireGuard", "WireGuard tunnellarini avtotiklash"],
+    "Health: all checks pass": ["Состояние: все проверки пройдены", "Holat: barcha tekshiruvlar oʻtdi"],
+    "Health: {0} problem(s)": ["Состояние: проблем - {0}", "Holat: {0} ta muammo"],
     "Domains (nginx)": ["Домены (nginx)", "Domenlar (nginx)"],
     "HTTP/2 for HTTPS domains": ["HTTP/2 для HTTPS-доменов", "HTTPS domenlar uchun HTTP/2"],
     "HTTP/2 for domains": ["HTTP/2 для доменов", "domenlar uchun HTTP/2"],
@@ -7189,6 +7737,8 @@ INDEX_HTML = r"""<!doctype html>
       <button type="button" id="wgInstall" hidden>Install WireGuard</button>
       <button type="button" id="wgNewTunnel" class="ghost" hidden>+ New tunnel</button></div>
     <p id="wgMsg" class="muted small"></p>
+    <label class="check" id="wgRecoverRow" hidden><input type="checkbox" id="wgAutoRecover"> Bring a tunnel back automatically if its interface disappears</label>
+    <p class="hint" id="wgRecoverHint" hidden>Only a missing or stopped interface is restarted - never because peers are offline. Pauses of 1, 5, 15 and 60 minutes between tries, at most 6 tries a day, then an alert.</p>
     <div id="wgTunnels"></div>
     <p class="muted small">Clients reach the tunnel network and the routes you list (e.g. the guest bridges). With NAT on, guests see
       this host's bridge address, so they need no route back to the VPN. The WireGuard port is opened in pve-gateway's firewall automatically.</p>
@@ -8526,6 +9076,7 @@ function renderVpn() {
   $('#wgState').replaceChildren(el('span', {class: 'chip ' + (WG.installed ? 'ok' : 'bad'), textContent: WG.installed ? 'installed' : 'not installed'}));
   $('#wgInstall').hidden = WG.installed; $('#wgInstall').disabled = job.state === 'pending';
   $('#wgNewTunnel').hidden = !WG.installed;
+  $('#wgRecoverRow').hidden = $('#wgRecoverHint').hidden = !WG.tunnels.length; $('#wgAutoRecover').checked = WG.auto_recover;
   $('#wgMsg').textContent = job.state === 'pending' || job.state === 'error' ? job.msg : !WG.installed ? 'WireGuard gives you secure access to this host and its guests from anywhere.' :
     !WG.tunnels.length ? 'No tunnel yet - click + New tunnel (the defaults are fine for most setups).' : '';
   $('#wgTunnels').replaceChildren(...WG.tunnels.map(t => {
@@ -8543,6 +9094,7 @@ function renderVpn() {
           await api('DELETE', '/api/wireguard/tunnels/' + t.id).catch(e => $('#wgMsg').textContent = e.message); loadVpn(); }})),
       el('p', {class: 'hint'}, 'Server public key: ', el('span', {class: 'mono', textContent: t.public_key}), ' ',
         el('button', {class: 'link', textContent: 'copy', onclick: () => navigator.clipboard.writeText(t.public_key)})),
+      wgHealth(t),
       el('div', {class: 'scroll'}, el('table', {},
         el('thead', {}, el('tr', {}, ...['', 'Peer', 'VPN address', 'Endpoint', 'Last handshake', 'Received / sent', ''].map(h => el('th', {textContent: h})))),
         el('tbody', {}, ...t.peers.map(p => {
@@ -8565,6 +9117,18 @@ function renderVpn() {
         t.peers.length ? null : el('p', {class: 'muted pad', textContent: 'No peers yet - add a device (phone, laptop) or a site (another router).'})));
   }));
 }
+// config file, interface, port, routes, systemd, last apply: open by itself when something is wrong
+function wgHealth(t) {
+  const items = t.health || [], bad = items.filter(h => h.status === 'fail' || h.status === 'warn').length;
+  const ul = el('ul', {class: 'checks'}); renderChecks(ul, items);
+  return el('details', {class: 'wg-health', open: bad > 0},
+    el('summary', {class: 'small' + (bad ? ' err' : ' muted'), textContent: bad ? 'Health: ' + bad + ' problem(s)' : 'Health: all checks pass'}), ul);
+}
+$('#wgAutoRecover').onchange = async e => {
+  if (!await askToggle(e, 'automatic recovery of WireGuard tunnels')) return;
+  try { await api('PUT', '/api/wireguard/settings', {auto_recover: e.target.checked}); flash('Saved'); }
+  catch (err) { e.target.checked = !e.target.checked; $('#wgMsg').textContent = err.message; }
+};
 function openWgTunnel(t) {
   wgTEdit = t ? t.id : null; const f = $('#wgTForm'), d = t || WG.defaults;
   $('#wgTTitle').textContent = t ? 'Edit tunnel ' + t.name : 'New tunnel'; $('#wgTErr').textContent = '';
@@ -8576,7 +9140,7 @@ $('#wgTForm').addEventListener('submit', async e => {
   e.preventDefault(); const f = e.target;
   const d = {name: f.name.value.trim(), port: f.port.value, address: f.address.value.trim(), endpoint: f.endpoint.value.trim(),
     client_routes: f.client_routes.value, dns: f.dns.value, nat: f.nat.checked, enabled: f.enabled.checked};
-  if (!await ask((wgTEdit ? 'Save tunnel ' : 'Create tunnel ') + d.name + '?', d.address + ', UDP ' + d.port + (d.enabled ? '. The tunnel is (re)started; connected peers stay connected.' : ' (disabled).'),
+  if (!await ask((wgTEdit ? 'Save tunnel ' : 'Create tunnel ') + d.name + '?', d.address + ', UDP ' + d.port + (d.enabled ? '. Only an address change restarts the tunnel; other changes are applied while it runs.' : ' (disabled).'),
     wgTEdit ? 'Save' : 'Create')) return;
   try { await api(wgTEdit ? 'PUT' : 'POST', '/api/wireguard/tunnels' + (wgTEdit ? '/' + wgTEdit : ''), d); $('#wgTDlg').close(); loadVpn(); }
   catch (err) { $('#wgTErr').textContent = err.message; }

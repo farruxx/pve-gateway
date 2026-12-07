@@ -247,6 +247,12 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `nginx-test-fails` | makes the next `nginx -t` fail, showing the rollback |
 | `cert-expiring` | makes every certificate expire in 5 days |
 | `nginx-outdated` | an nginx security update is waiting in apt (Debug warns) |
+| `wg-up-fails` | the next WireGuard start fails like the 2026-12-02 incident (`RTNETLINK answers: File exists`, exit 2); shows the rollback |
+| `wg-no-module` | the wireguard kernel module is missing |
+| `wg-strip-fails` | `wg-quick strip` fails; peer changes are not applied blindly |
+| `wg-port-busy` | another program (openvpn) listens on UDP 51821 |
+| `wg-unmanaged` | a hand-made `wg1` that pve-gateway must not touch |
+| `wg-down` | WireGuard interfaces disappear while systemd says active (auto-recovery) |
 | `no-stream-module` | nginx without its stream module, so PROXY protocol port rules can't be saved (Install button in the rule dialog) |
 | `no-dnsmasq` | dnsmasq is missing, so SDN DHCP can't work (Install button on the Network tab) |
 | `no-sdn` | an old Proxmox VE (7.4) without the SDN API |
@@ -281,6 +287,19 @@ The **VPN** tab sets up WireGuard on the host:
 - **Peer details:** optional pre-shared keys, and live status per peer: online, last handshake, endpoint and traffic.
 
 Peer changes are applied with `wg syncconf`, so connected clients stay connected. There are no free-form `PostUp` lines. NAT for VPN clients (*NAT to guest networks*) and forwarding are pve-gateway iptables rules, and the WireGuard port opens automatically in pve-gateway's firewall. Private keys stay in `/etc/pve-gateway/wireguard/` and `/etc/wireguard/` (mode 0600); they never appear in `config.json`, the API or the debug report.
+
+**How tunnels are run.** systemd (`wg-quick@<name>`) is the only owner of a tunnel's interface: pve-gateway starts, restarts and stops it through `systemctl` and never starts a running tunnel twice. A change only touches the tunnel it is about. Changes to other tunnels, DHCP, NAT, nginx or the firewall leave running tunnels alone. Peer, key and port changes are synced in place and the routes for a site's networks are updated; only an address change restarts the tunnel.
+
+- **Before saving**, these are refused with an explanation:
+  - an interface or `/etc/wireguard/<name>.conf` that pve-gateway doesn't manage (managed files start with `# pve-gateway managed tunnel <id>`);
+  - a UDP port that another program uses;
+  - a site network that overlaps the tunnel, another peer, a host network or an existing route (which would make `wg-quick` fail with `RTNETLINK answers: File exists`);
+  - IPv6 networks when IPv6 is off;
+  - a subnet change that would leave peers outside it.
+- **If applying fails**, the previous `/etc/wireguard/<name>.conf` is restored (a copy stays in `<name>.conf.prev`) and the tunnel is brought back to how it was. Other tunnels are still applied. Keys of deleted tunnels and peers are removed only after everything worked, and a deleted tunnel's config is kept as `<name>.conf.removed`.
+- **Health** (on each tunnel card and in Debug): the config file, the interface and its administrative state, the listen port, the routes, the systemd unit, the last apply with its error and rollback, and handshakes (information only).
+- **Auto-recovery** (optional, off by default) brings back an interface that disappeared. It waits 1, 5, 15 and 60 minutes between tries, makes at most 6 tries a day, and then sends an alert. Offline peers never cause a restart.
+- **Logging.** The log records who changed what and why, a summary of the change without keys, the exit codes, and the rollback result. Keys never appear in the log, even with verbose logging.
 
 ## Network: DHCP, IPAM and DNS (Proxmox SDN)
 

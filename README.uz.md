@@ -247,6 +247,12 @@ Xostni ataylab buzish uchun ssenariyni ishga tushiring. Ular Diagnostika boʻlim
 | `nginx-test-fails` | navbatdagi `nginx -t` ni xato bilan yakunlaydi va orqaga qaytarishni koʻrsatadi |
 | `cert-expiring` | barcha sertifikatlar muddatini 5 kunda tugaydigan qiladi |
 | `nginx-outdated` | apt da nginx xavfsizlik yangilanishi kutmoqda (Debug ogohlantiradi) |
+| `wg-up-fails` | WireGuard ning keyingi ishga tushishi 2026-12-02 hodisasidagidek muvaffaqiyatsiz boʻladi (`RTNETLINK answers: File exists`, kod 2); orqaga qaytarishni koʻrsatadi |
+| `wg-no-module` | wireguard yadro moduli yoʻq |
+| `wg-strip-fails` | `wg-quick strip` xato bilan tugaydi; tugun oʻzgarishlari koʻr-koʻrona qoʻllanmaydi |
+| `wg-port-busy` | boshqa dastur (openvpn) UDP 51821 ni tinglaydi |
+| `wg-unmanaged` | qoʻlda yaratilgan `wg1`, unga pve-gateway tegmasligi kerak |
+| `wg-down` | systemd faol deb hisoblayotganda WireGuard interfeyslari yoʻqoladi (avtotiklash) |
 | `no-stream-module` | nginx da stream moduli yoʻq, shuning uchun PROXY protocol port qoidalari saqlanmaydi (qoida oynasida Oʻrnatish tugmasi) |
 | `no-dnsmasq` | dnsmasq yoʻq, shuning uchun SDN DHCP ishlay olmaydi (Tarmoq boʻlimida Oʻrnatish tugmasi) |
 | `no-sdn` | SDN API siz eski Proxmox VE (7.4) |
@@ -281,6 +287,19 @@ CLI: `pve-gateway monitors` barcha tekshiruvlarni bir marta ishga tushiradi; `pv
 - **Tugun tafsilotlari:** ixtiyoriy pre-shared kalitlar va har bir tugun uchun jonli holat: onlayn, oxirgi handshake, endpoint va trafik.
 
 Tugunlardagi oʻzgarishlar `wg syncconf` bilan qoʻllanadi, shuning uchun ulangan mijozlar uzilmaydi. Erkin shakldagi `PostUp` qatorlari yoʻq. VPN mijozlari uchun NAT (*Mehmon tarmoqlariga NAT*) va yoʻnaltirish pve-gateway ning iptables qoidalari hisoblanadi, WireGuard porti esa pve-gateway fayrvolida avtomatik ochiladi. Maxfiy kalitlar `/etc/pve-gateway/wireguard/` va `/etc/wireguard/` da (rejim 0600) saqlanadi; ular hech qachon `config.json`, API yoki diagnostika hisobotida koʻrinmaydi.
+
+**Tunnellar qanday ishlaydi.** Tunnel interfeysining yagona egasi systemd (`wg-quick@<name>`): pve-gateway uni `systemctl` orqali ishga tushiradi, qayta ishga tushiradi va toʻxtatadi va ishlab turgan tunnelni hech qachon ikkinchi marta ishga tushirmaydi. Oʻzgarish faqat oʻzi tegishli tunnelga taʼsir qiladi. Boshqa tunnellar, DHCP, NAT, nginx yoki fayrvoldagi oʻzgarishlar ishlab turgan tunnellarga tegmaydi. Tugun, kalit va port oʻzgarishlari tunnel ishlab turganida sinxronlanadi, sayt tarmoqlariga marshrutlar yangilanadi; qayta ishga tushirish faqat manzil oʻzgarganda kerak.
+
+- **Saqlashdan oldin** quyidagilar izoh bilan rad etiladi:
+  - pve-gateway boshqarmaydigan interfeys yoki `/etc/wireguard/<name>.conf` (boshqariladigan fayllar `# pve-gateway managed tunnel <id>` bilan boshlanadi);
+  - boshqa dastur ishlatayotgan UDP port;
+  - tunnel, boshqa tugun, xost tarmogʻi yoki mavjud marshrut bilan kesishadigan sayt tarmogʻi (bunda `wg-quick` `RTNETLINK answers: File exists` bilan toʻxtaydi);
+  - IPv6 oʻchirilganda IPv6 tarmoqlar;
+  - tugunlarni undan tashqarida qoldiradigan quyi tarmoq oʻzgarishi.
+- **Qoʻllash muvaffaqiyatsiz boʻlsa**, oldingi `/etc/wireguard/<name>.conf` tiklanadi (nusxasi `<name>.conf.prev` da qoladi) va tunnel avvalgi holatiga qaytariladi. Boshqa tunnellar baribir qoʻllanadi. Oʻchirilgan tunnel va tugunlarning kalitlari faqat hammasi muvaffaqiyatli boʻlgandan keyin oʻchiriladi, oʻchirilgan tunnel konfiguratsiyasi esa `<name>.conf.removed` sifatida saqlanadi.
+- **Holat** (har bir tunnel kartasida va Debug da): konfiguratsiya fayli, interfeys va uning maʼmuriy holati, port, marshrutlar, systemd unit, xatosi va orqaga qaytarish natijasi bilan oxirgi qoʻllash, handshake lar (faqat maʼlumot uchun).
+- **Avtotiklash** (ixtiyoriy, standart holatda oʻchirilgan) yoʻqolgan interfeysni qayta ishga tushiradi. Urinishlar orasida 1, 5, 15 va 60 daqiqa kutadi, sutkasiga koʻpi bilan 6 marta urinadi, soʻng ogohlantirish yuboradi. Oflayn tugunlar hech qachon qayta ishga tushirishga sabab boʻlmaydi.
+- **Jurnal.** Jurnalga kim nimani va nima uchun oʻzgartirgani, kalitlarsiz oʻzgarishlar xulosasi, buyruqlarning chiqish kodlari va orqaga qaytarish natijasi yoziladi. Kalitlar batafsil jurnalda ham jurnalga tushmaydi.
 
 ## Tarmoq: DHCP, IPAM va DNS (Proxmox SDN)
 

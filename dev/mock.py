@@ -10,6 +10,7 @@ and CLI commands (status / test / debug / flush / mock ...) all see the same thi
 """
 import base64
 import hashlib
+import ipaddress
 import urllib.parse
 import json
 import os
@@ -61,6 +62,12 @@ SCENARIOS = {
     "pvefw-no-http": "Proxmox firewall enabled without a rule accepting HTTP/HTTPS",
     "no-fail2ban": "fail2ban is not installed (use the Install button)",
     "no-wireguard": "wireguard-tools is not installed (use the Install button)",
+    "wg-up-fails": "the next WireGuard start fails like the 2026-12-02 incident (RTNETLINK answers: File exists, exit 2)",
+    "wg-no-module": "the wireguard kernel module is missing (tunnels can't start)",
+    "wg-strip-fails": "wg-quick strip fails (peer changes on a running tunnel must not be applied blindly)",
+    "wg-port-busy": "another program (openvpn) listens on UDP 51821",
+    "wg-unmanaged": "a hand-made WireGuard interface wg1 (not managed by pve-gateway) is running",
+    "wg-down": "every WireGuard interface disappears (systemd still says active) - for auto-recovery",
     "dnat-80": "another tool's iptables rule forwards ports 80/443 to a firewall VM instead of the host's nginx",
     "nginx-outdated": "a security update for nginx is waiting in apt (Debug shows it)",
     "no-stream-module": "nginx without its stream module (PROXY protocol port rules need: apt install libnginx-mod-stream)",
@@ -504,6 +511,26 @@ server {
                                          % HOST_IP)
             elif name == "no-wireguard":
                 st["wg"] = {"installed": False, "up": []}
+            elif name == "wg-up-fails":
+                st["wg"]["fail_next_up"] = True
+            elif name == "wg-no-module":
+                st["wg"]["no_module"] = True
+            elif name == "wg-strip-fails":
+                st["wg"]["strip_fails"] = True
+            elif name == "wg-port-busy":
+                st["wg"]["port_busy"] = True
+            elif name == "wg-unmanaged":
+                path = self.path_for("/etc/wireguard/wg1.conf")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write("[Interface]\nAddress = 10.98.0.1/24\nListenPort = 51900\nPrivateKey = %s\n"
+                            % base64.b64encode(os.urandom(32)).decode())
+                st["wg"]["up"] = [n for n in st["wg"]["up"] if n != "wg1"] + ["wg1"]
+                st["wg"]["foreign"] = ["wg1"]
+            elif name == "wg-down":
+                for n in st["wg"]["up"]:
+                    st["wg"].setdefault("routes", {}).pop(n, None)
+                st["wg"]["up"] = [n for n in st["wg"]["up"] if n in st["wg"].get("foreign", [])]
             elif name == "no-dnsmasq":
                 self._sdn(st)["dnsmasq"] = False
             elif name == "no-sdn":
@@ -686,6 +713,40 @@ server {
         return 0, "message: There is no subscription key\nserverid: 0123456789ABCDEF0123456789ABCDEF\nstatus: notfound", False
 
     def c_ip(self, st, a, data):
+        w = st["wg"]
+        if "link" in a and "show" in a:
+            name = a[-1]
+            if name in w["up"]:
+                flags = "POINTOPOINT,NOARP" + ("" if name in w.get("admin_down", []) else ",UP,LOWER_UP")
+                return 0, ("12: %s: <%s> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\"
+                           "    link/none" % (name, flags)), False
+            if name in ("vmbr0", "vmbr1", "enp3s0", "lo"):
+                return 0, "2: %s: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500" % name, False
+            return 1, 'Device "%s" does not exist.' % name, False
+        if "route" in a and ("replace" in a or "del" in a):
+            dev, net = a[a.index("dev") + 1], a[a.index("replace" if "replace" in a else "del") + 1]
+            if dev not in w["up"]:
+                return 1, 'Cannot find device "%s"' % dev, False
+            r = w.setdefault("routes", {}).setdefault(dev, [])
+            if "replace" in a and net not in r:
+                r.append(net)
+            elif "del" in a:
+                if net not in r:
+                    return 2, "RTNETLINK answers: No such process", False
+                r.remove(net)
+            return 0, "", True
+        if "route" in a and "show" in a and "dev" in a:
+            dev = a[a.index("dev") + 1]
+            if dev not in w["up"]:
+                return 1, 'Cannot find device "%s"' % dev, False
+            addr = self._wg_addr(dev)
+            out = []
+            if addr:
+                itf = ipaddress.ip_interface(addr)
+                out.append("%s proto kernel scope link src %s" % (itf.network, itf.ip))
+            out += ["%s scope link" % n.replace("/32", "") if n.endswith("/32") else "%s scope link" % n
+                    for n in w.get("routes", {}).get(dev, [])]
+            return 0, "\n".join(out), False
         if "-6" in a and "addr" in a:
             return 0, "\n".join(["lo               UNKNOWN        ::1/128",
                                  "vmbr0            UP             fe80::be24:11ff:fe00:1/64",
@@ -716,14 +777,17 @@ server {
             ] + ["%-16s UP             %s" % (v, a) for v, a, n in self._sdn_addrs(st)] + [
                 "tap100i0         UNKNOWN        ",
                 "veth101i0@if2    UP             ",
-            ]), False
+            ] + ["%-16s UNKNOWN        %s" % (n, self._wg_addr(n)) for n in w["up"]]), False
         if "route" in a:
             return 0, "\n".join([
                 "default via 192.168.1.1 dev vmbr0 proto kernel onlink",
                 "10.10.10.0/24 dev vmbr1 proto kernel scope link src %s" % BRIDGE_IP,
                 "192.168.1.0/24 dev vmbr0 proto kernel scope link src %s" % HOST_IP,
                 "192.168.50.0/24 via 10.10.10.254 dev vmbr1",
-            ] + ["%s dev %s proto kernel scope link src %s" % (n, v, a.split("/")[0]) for v, a, n in self._sdn_addrs(st)]), False
+            ] + ["%s dev %s proto kernel scope link src %s" % (n, v, a.split("/")[0]) for v, a, n in self._sdn_addrs(st)]
+                + ["%s dev %s proto kernel scope link src %s" % (ipaddress.ip_interface(self._wg_addr(n)).network, n,
+                                                                  self._wg_addr(n).split("/")[0]) for n in w["up"] if self._wg_addr(n)]
+                + ["%s dev %s scope link" % (r, n) for n in w["up"] for r in w.get("routes", {}).get(n, [])]), False
         return 1, "(mock) unsupported ip call", False
 
     def c_ping(self, st, a, data):
@@ -739,6 +803,9 @@ server {
     def c_ss(self, st, a, data):
         procs = "p" in (a[0] if a else "")
         lines = list(SS_LINES)
+        lines += [("udp", "UNCONN", "0.0.0.0:%d" % self._wg_port(n), "") for n in st["wg"]["up"]]
+        if st["wg"].get("port_busy"):
+            lines.append(("udp", "UNCONN", "0.0.0.0:51821", 'users:(("openvpn",pid=1777,fd=6))'))
         if st.get("nginx_active", True):
             lines += [("tcp", "LISTEN", "0.0.0.0:80", 'users:(("nginx",pid=3010,fd=6))'),
                       ("tcp", "LISTEN", "0.0.0.0:443", 'users:(("nginx",pid=3010,fd=8))')]
@@ -920,6 +987,8 @@ server {
                                     % n for n in st["wg"]["up"]), False
             if a[1] not in st["wg"]["up"]:
                 return 1, "Unable to access interface: No such device", False
+            if a[2:] == ["listen-port"]:
+                return 0, str(self._wg_port(a[1])), False
             if a[2:] == ["dump"]:
                 conf = _read_text(self.path_for("/etc/wireguard/%s.conf" % a[1]))
                 port = re.search(r"ListenPort = (\d+)", conf)
@@ -936,26 +1005,117 @@ server {
             return 0, "interface: %s" % a[1], False
         return 1, "(mock) unsupported wg call", False
 
+    def _wg_conf(self, name):
+        return _read_text(self.path_for("/etc/wireguard/%s.conf" % name))
+
+    def _wg_port(self, name):
+        m = re.search(r"ListenPort = (\d+)", self._wg_conf(name))
+        return int(m.group(1)) if m else 51820
+
+    def _wg_addr(self, name):
+        m = re.search(r"^Address = (\S+)", self._wg_conf(name), re.M)
+        return m.group(1) if m else ""
+
+    def _wg_allowed(self, name):
+        return [x.strip() for m in re.findall(r"^AllowedIPs = (.+)$", self._wg_conf(name), re.M) for x in m.split(",")]
+
+    def _base_routes(self, st):
+        return ["192.168.1.0/24", "10.10.10.0/24", "192.168.50.0/24"] + [n for v, a_, n in self._sdn_addrs(st)]
+
+    def _wg_up(self, st, name):
+        """wg-quick up: like the real one, a failing step deletes the interface it just created."""
+        w = st["wg"]
+        conf = self._wg_conf(name)
+        if name in w["up"]:
+            return 1, "wg-quick: `%s' already exists" % name
+        if not conf:
+            return 1, "wg-quick: `/etc/wireguard/%s.conf' does not exist" % name
+        if w.get("no_module"):
+            return 2, ("[#] ip link add %s type wireguard\nError: Unknown device type.\n"
+                       "Unable to access interface: Protocol not supported\n[#] ip link delete dev %s" % (name, name))
+        steps = ["[#] ip link add %s type wireguard" % name, "[#] wg setconf %s /dev/fd/63" % name,
+                 "[#] ip -4 address add %s dev %s" % (self._wg_addr(name), name), "[#] ip link set mtu 1420 up dev %s" % name]
+        net = self._wg_addr(name)
+        taken = set(self._base_routes(st)) | {r for k, v in w.get("routes", {}).items() if k != name for r in v}
+        for n in self._wg_allowed(name):
+            steps.append("[#] ip -4 route add %s dev %s" % (n, name))
+            if w.pop("fail_next_up", False) or n in taken:
+                return 2, "\n".join(steps + ["RTNETLINK answers: File exists", "[#] ip link delete dev %s" % name])
+        w["up"].append(name)
+        w.setdefault("routes", {})[name] = [n for n in self._wg_allowed(name) if n != net]
+        return 0, "\n".join(steps)
+
     def c_wg_quick(self, st, a, data):
         if not st["wg"]["installed"]:
             return 127, "(mock) command not found: wg-quick", False
         verb, name = a[0], a[1]
-        conf = _read_text(self.path_for("/etc/wireguard/%s.conf" % name))
+        conf = self._wg_conf(name)
         if verb == "up":
-            if name in st["wg"]["up"]:
-                return 1, "wg-quick: `%s' already exists" % name, False
-            if not conf:
-                return 1, "wg-quick: `/etc/wireguard/%s.conf' does not exist" % name, False
-            st["wg"]["up"].append(name)
-            return 0, "[#] ip link add %s type wireguard" % name, True
+            rc, out = self._wg_up(st, name)
+            return rc, out, True
         if verb == "down":
             if name not in st["wg"]["up"]:
                 return 1, "wg-quick: `%s' is not a WireGuard interface" % name, False
             st["wg"]["up"].remove(name)
+            st["wg"].setdefault("routes", {}).pop(name, None)
             return 0, "[#] ip link delete dev %s" % name, True
         if verb == "strip":
+            if st["wg"].get("strip_fails"):
+                return 1, "wg-quick: Line unrecognized: `MTU=auto'", False
+            if not conf:
+                return 1, "wg-quick: `/etc/wireguard/%s.conf' does not exist" % name, False
             return 0, "\n".join(l for l in conf.splitlines() if not re.match(r"^(Address|DNS|MTU|Table|PreUp|PostUp|PreDown|PostDown)\s*=", l)), False
         return 1, "(mock) unsupported wg-quick call", False
+
+    def _wg_unit(self, st, verb, name):
+        """systemd's wg-quick@<name>: a oneshot that stays "active" even if the interface is deleted behind its back."""
+        w = st["wg"]
+        units = w.setdefault("units", {})
+        state = units.get(name, "inactive")
+        if verb == "is-active":
+            return (0 if state == "active" else 3), state
+        if verb == "is-enabled":
+            return (0, "enabled") if name in w.get("enabled", []) else (1, "disabled")
+        if verb in ("enable", "disable"):
+            en = set(w.get("enabled", []))
+            (en.add if verb == "enable" else en.discard)(name)
+            w["enabled"] = sorted(en)
+            return 0, ""
+        if verb == "reset-failed":
+            if state == "failed":
+                units[name] = "inactive"
+            return 0, ""
+        if verb in ("stop", "restart"):
+            if name in w["up"]:
+                w["up"].remove(name)
+                w.setdefault("routes", {}).pop(name, None)
+            units[name] = "inactive"
+            if verb == "stop":
+                return 0, ""
+        if verb in ("start", "restart"):
+            if units.get(name) == "active":
+                return 0, ""  # systemd: starting an active unit does nothing
+            rc, out = self._wg_up(st, name)
+            w.setdefault("journal", {})[name] = out
+            if rc != 0:
+                units[name] = "failed"
+                return 1, ("Job for wg-quick@%s.service failed because the control process exited with error code.\n"
+                           "See \"systemctl status wg-quick@%s.service\" and \"journalctl -xeu wg-quick@%s.service\" for details."
+                           % (name, name, name))
+            units[name] = "active"
+            return 0, ""
+        return 1, "(mock) unsupported systemctl call for wg-quick@%s" % name
+
+    def c_journalctl(self, st, a, data):
+        unit = a[a.index("-u") + 1] if "-u" in a else ""
+        if unit.startswith("wg-quick@"):
+            return 0, st["wg"].get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
+        return 0, "-- No entries --", False
+
+    def c_modprobe(self, st, a, data):
+        if "wireguard" in a and st["wg"].get("no_module"):
+            return 1, "modprobe: FATAL: Module wireguard not found in directory /lib/modules/6.8.12-4-pve", False
+        return 0, "", False
 
     def c_apt(self, st, a, data):
         if a[:2] == ["list", "--upgradable"]:
@@ -997,7 +1157,10 @@ server {
     def c_systemctl(self, st, a, data):
         if a[-1].startswith("dnsmasq@") and a[0] == "is-active" and not self._sdn(st)["dnsmasq"]:
             return 4, "inactive", False
-        if a[-1].startswith(("wg-quick@", "dnsmasq")):
+        if a[-1].startswith("wg-quick@"):
+            rc, out = self._wg_unit(st, a[0], a[-1].split("@", 1)[1])
+            return rc, out, a[0] not in ("is-active", "is-enabled")
+        if a[-1].startswith("dnsmasq"):
             return 0, "", False
         if a[-1] != "nginx":
             return 1, "(mock) only nginx is simulated", False
