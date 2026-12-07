@@ -4,6 +4,22 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.18.0 - 2026-12-07
+- Outbound NAT on the Network tab: guests on a private network reach the internet with the host's address
+  (masquerade, or SNAT to a fixed address of the outgoing interface), without a router VM. The rules live in
+  pve-gateway's own chains (`PVEGW_POST`, `PVEGW_FWD`), leave traffic inside the network and replies to forwarded
+  ports alone (`! --ctstate DNAT`), and come back after a reboot with the service.
+- Checks before saving: the interface exists, the SNAT address is on it, the source doesn't contain the host's own
+  address there (and isn't `0.0.0.0/0`), no overlap with other NAT rules or a masquerading WireGuard tunnel.
+- Other tools' source NAT for the same traffic (Proxmox SDN SNAT, `post-up ... MASQUERADE`) is shown as a warning on
+  the Network tab and in Debug, and never changed.
+- A NAT change on the WAN interface must be confirmed within 60 s, like a firewall change. Saving shows a preview of
+  the generated rules first. Health checks per rule in Debug; new connection counters per rule.
+- Backups: new restorable part "Outbound NAT".
+- A part that waits for confirmation and is changed again keeps waiting: confirming keeps the newest state, the
+  timer goes back to the last confirmed one.
+- New mock scenario `nat-foreign-overlap`.
+
 ## 1.17.0 - 2026-12-07
 - Changes are now transactional. Every change to rules, domains, the firewall, fail2ban, settings, WireGuard and every
   restore goes through the same steps: check, safety backup (firewall, VPN, restore), test, apply only the parts it
