@@ -1,0 +1,9 @@
+IP Address;MAC Address;Hostname;Description;Status
+10.10.10.60;BC-24-11-00-00-68;win11;Windows desktop;Active
+10.10.10.61;bc:24:11:00:00:69;office-gw;;Active
+10.10.10.62;02:11:22:33:44:55;printer.lan;Office printer;Active
+10.10.10.63;02:11:22:33:44:56;old-nas;;Expired
+10.10.11.5;02:11:22:33:44:57;elsewhere;wrong subnet;Active
+10.10.10.1;02:11:22:33:44:58;gw-clash;;Active
+10.10.10.62;02:11:22:33:44:59;dup-ip;;Active
+not-an-ip;02:11:22:33:44:60;bad;;Active

