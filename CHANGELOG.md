@@ -4,6 +4,28 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.16.0 - 2026-12-07
+- WireGuard: fixes for the tunnel lifecycle (the 2026-12-02 incident: `wg-quick up wg0` exit 2 / RTNETLINK, wg0 gone,
+  wg1 not started). Root causes found in the code:
+  - restarting pve-gateway (for example after an update) while a tunnel was up dropped that tunnel from the config,
+    because its own interface counted as a conflicting host network;
+  - one failing tunnel stopped every tunnel after it from starting;
+  - `wg-quick strip` errors were fed to `wg syncconf`;
+  - `wg-quick up` ran next to systemd's `wg-quick@` units (boot race, "already exists");
+  - keys were deleted before the apply, so a rollback had none.
+- Tunnels are now run only through `systemctl` (`wg-quick@<name>`) and are never started twice. Each tunnel is applied
+  on its own and only when it changed. Peer changes are synced in place with their routes; only an address change
+  restarts. A failed apply restores the previous config (`<name>.conf.prev`) and state.
+- Checks before saving: interfaces and conf files that pve-gateway doesn't manage (new marker line), busy UDP ports,
+  AllowedIPs overlaps (other peers, tunnels, host networks, existing routes), IPv6 when it is off, peers left outside
+  a changed subnet.
+- Health per tunnel (VPN tab and Debug): config file, interface and administrative state, listen port, routes, systemd
+  unit, last apply with error and rollback, handshakes. Optional auto-recovery with backoff (1/5/15/60 min, 6 tries a
+  day, then an alert); offline peers never trigger it.
+- Logs say who changed what and why, with a summary without keys and the rollback result. Private keys no longer reach
+  the verbose log (`wg pubkey` input was logged before).
+- Mock scenarios: `wg-up-fails`, `wg-no-module`, `wg-strip-fails`, `wg-port-busy`, `wg-unmanaged`, `wg-down`.
+
 ## 1.15.0 - 2026-11-19
 - nginx hardening for the domains, in Settings > Domains (nginx): the nginx version is hidden (`server_tokens off`)
   and TLS session tickets are off (`ssl_session_tickets off`, CVE-2026-97629). Both are new defaults and can be
