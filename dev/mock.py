@@ -54,6 +54,9 @@ SCENARIOS = {
     "foreign-dnat": "insert someone else's DNAT rule at the top of PREROUTING",
     "dhcp-port-busy": "another DHCP server (isc-dhcp-server) listens on UDP 67 on all interfaces",
     "rogue-dhcp": "a second DHCP server (a forgotten router VM) answers on vmbr1 - shows up in Check for other DHCP servers",
+    "ip-conflict": "another device (a forgotten router) answers ARP for 10.10.20.254 on vmbr1",
+    "net-drift": "a network reload (ifreload -a) drops the addresses pve-gateway added to bridges (the watchdog adds them back)",
+    "no-ifupdown2": "the host has classic ifupdown instead of ifupdown2 (interfaces.d is not used for bridge addresses)",
     "nat-foreign-overlap": "add an SDN-style SNAT for 10.20.30.0/24 out of vmbr0 to POSTROUTING (the sample host already masquerades 10.10.10.0/24 there)",
     "traffic": "simulate a burst of incoming connections on all rules",
     "nginx-stopped": "stop nginx (domains stop answering)",
@@ -488,6 +491,12 @@ server {
                 nat["PREROUTING"].insert(0, "-p tcp -m tcp --dport 8443 -j DNAT --to-destination 10.10.10.99:443")
             elif name in ("dhcp-port-busy", "rogue-dhcp"):
                 st.setdefault("dhcp", {})["port_busy" if name == "dhcp-port-busy" else "rogue"] = True
+            elif name == "ip-conflict":
+                st["arp_conflict"] = {"10.10.20.254": "00:0c:29:5a:11:fe"}
+            elif name == "net-drift":
+                st["addrs"] = {}
+            elif name == "no-ifupdown2":
+                st["no_ifupdown2"] = True
             elif name == "nat-foreign-overlap":
                 nat["POSTROUTING"].append("-s 10.20.30.0/24 -o vmbr0 -j SNAT --to-source 192.168.1.50")
             elif name == "traffic":
@@ -783,16 +792,37 @@ server {
             if ip.startswith("192.168.1."):
                 return 0, "%s dev vmbr0 src %s uid 0 \n    cache " % (ip, HOST_IP), False
             return 0, "%s via 192.168.1.1 dev vmbr0 src %s uid 0 \n    cache " % (ip, HOST_IP), False
+        if "addr" in a and ("add" in a or "del" in a):
+            dev, cidr = a[a.index("dev") + 1], a[a.index("add" if "add" in a else "del") + 1]
+            if dev not in ("vmbr0", "vmbr1", "enp3s0"):
+                return 1, 'Cannot find device "%s"' % dev, False
+            extra = st.setdefault("addrs", {}).setdefault(dev, [])
+            if "add" in a:
+                if cidr in extra or cidr.split("/")[0] in (HOST_IP, BRIDGE_IP):
+                    return 2, "RTNETLINK answers: File exists", False
+                extra.append(cidr)
+            else:
+                if cidr not in extra:
+                    return 2, "RTNETLINK answers: Cannot assign requested address", False
+                extra.remove(cidr)
+            return 0, "", True
         if "addr" in a:
-            return 0, "\n".join([
+            extra = st.get("addrs", {})
+            lines = [
                 "lo               UNKNOWN        127.0.0.1/8",
-                "enp3s0           UP             ",
-                "vmbr0            UP             %s/24" % HOST_IP,
-                "vmbr1            UP             %s/24" % BRIDGE_IP,
+                "enp3s0           UP             " + " ".join(extra.get("enp3s0", [])),
+                "vmbr0            UP             %s/24 %s" % (HOST_IP, " ".join(extra.get("vmbr0", []))),
+                "vmbr1            UP             %s/24 %s" % (BRIDGE_IP, " ".join(extra.get("vmbr1", []))),
             ] + ["%-16s UP             %s" % (v, a) for v, a, n in self._sdn_addrs(st)] + [
                 "tap100i0         UNKNOWN        ",
                 "veth101i0@if2    UP             ",
-            ] + ["%-16s UNKNOWN        %s" % (n, self._wg_addr(n)) for n in w["up"]]), False
+            ] + ["%-16s UNKNOWN        %s" % (n, self._wg_addr(n)) for n in w["up"]]
+            if "dev" in a:
+                dev = a[a.index("dev") + 1]
+                lines = [l for l in lines if l.split()[:1] == [dev]]
+                if not lines:
+                    return 1, 'Device "%s" does not exist.' % dev, False
+            return 0, "\n".join(l.rstrip() for l in lines), False
         if "route" in a:
             return 0, "\n".join([
                 "default via 192.168.1.1 dev vmbr0 proto kernel onlink",
@@ -1149,6 +1179,9 @@ server {
         return 1, "(mock) unsupported apt call", False
 
     def c_dpkg_query(self, st, a, data):
+        if a[-1] == "ifupdown2":
+            return (1, "dpkg-query: no packages found matching ifupdown2", False) if st.get("no_ifupdown2") else \
+                (0, "3.2.0-1+pmx11", False)
         if a[-1] == "nginx":
             return 0, "1.22.1-9+deb12u4" if st.get("nginx_update") is False else "1.22.1-9+deb12u3", False
         return 1, "dpkg-query: no packages found matching %s" % a[-1], False
@@ -1608,6 +1641,37 @@ server {
             self._dhcp_leases(st, bridge, conf)
             return 0, "", True
         return 1, "(mock) unsupported systemctl call", False
+
+    def c_ifquery(self, st, a, data):
+        """ifupdown2 merges the main file's stanza with ours from interfaces.d."""
+        dev = a[-1]
+        main = {"vmbr0": ["address %s/24" % HOST_IP, "gateway 192.168.1.1", "bridge-ports enp3s0", "bridge-stp off", "bridge-fd 0"],
+                "vmbr1": ["address %s/24" % BRIDGE_IP, "bridge-ports none", "bridge-stp off", "bridge-fd 0"]}.get(dev)
+        if main is None:
+            return 1, "error: %s: no iface found" % dev, False
+        ours = []
+        p = self.path_for("/etc/network/interfaces.d/pve-gateway")
+        if os.path.exists(p) and not st.get("no_ifupdown2"):
+            cur = None
+            for line in open(p).read().splitlines():
+                if line.startswith("iface "):
+                    cur = line.split()[1]
+                elif cur == dev and line.strip().startswith("address"):
+                    ours.append(line.strip().split("#")[0].strip())
+        return 0, "auto %s\niface %s inet static\n%s\n" % (dev, dev, "\n".join("\t" + l for l in ours + main)), False
+
+    def garp(self, bridge, ip):
+        with self.lock:
+            st = self._load()
+            st.setdefault("garp", []).append("%s %s" % (bridge, ip))
+            st["garp"] = st["garp"][-20:]
+            self._save(st)
+
+    def arp_probe(self, bridge, ip):
+        with self.lock:
+            st = self._load()
+        time.sleep(0.2)
+        return st.get("arp_conflict", {}).get(ip)
 
     def c_dhcp_release(self, st, a, data):
         if len(a) < 3:

@@ -4,6 +4,19 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.21.0 - 2026-12-07
+- Bridge addresses on the Network tab: extra IPv4 addresses on existing bridges (a second guest network on vmbr1,
+  another public IP on vmbr0). Only that one address is added or removed (`ip addr add|del`), followed by a
+  gratuitous ARP; networking is never restarted and `/etc/network/interfaces` is never edited.
+- Kept across reboots in `/etc/network/interfaces.d/pve-gateway` (an `iface vmbrN` stanza that ifupdown2 merges with
+  the main file); pve-gateway also re-adds missing addresses at start and every few minutes (after `ifreload -a`).
+- Checks before adding: the address is valid and not the network / broadcast address, not on the host already, its
+  network doesn't overlap another interface's, and no other device answers ARP for it (duplicate address detection).
+- Removing, disabling or changing an address, or adding one on the WAN bridge, must be confirmed within 60 s (with a
+  safety backup). The address you opened the UI through, a DHCP gateway and an SNAT address can't be removed.
+- Health checks (active, listed by `ifquery`) and the raw file / `ifquery` output in Debug; backup part
+  "Bridge addresses"; new mock scenarios `ip-conflict`, `net-drift`, `no-ifupdown2`.
+
 ## 1.20.0 - 2026-12-07
 - Native DHCP: import reservations from another DHCP server - CSV (any column order, `,` `;` or tab), JSON, XML
   (generic, and Kerio Control's `<variable name=...>` format) and dnsmasq lease files / `dhcp-host=` lines.

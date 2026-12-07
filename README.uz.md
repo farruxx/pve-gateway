@@ -244,6 +244,9 @@ Xostni ataylab buzish uchun ssenariyni ishga tushiring. Ular Diagnostika boʻlim
 | `foreign-dnat` | bizning hook dan yuqoriga boshqa DNAT qoidasini qoʻyadi (ogohlantirish) |
 | `dhcp-port-busy` | boshqa DHCP server barcha interfeyslarda UDP 67 ni tinglaydi (oʻz DHCP serveri ishga tushmaydi) |
 | `rogue-dhcp` | `vmbr1` da ikkinchi DHCP server javob beradi («Boshqa DHCP serverlarni tekshirish»da koʻrinadi) |
+| `ip-conflict` | `vmbr1` da boshqa qurilma `10.10.20.254` ga ARP orqali javob beradi (bu manzilni qoʻshish rad etiladi) |
+| `net-drift` | tarmoqni qayta yuklash pve-gateway koʻpriklarga qoʻshgan manzillarni olib tashlaydi (watchdog ularni qaytaradi) |
+| `no-ifupdown2` | ifupdown2 oʻrniga klassik ifupdown (koʻprik manzillari interfaces.d ga yozilmaydi) |
 | `nat-foreign-overlap` | `vmbr0` orqali `10.20.30.0/24` uchun SDN uslubidagi SNAT qoʻshadi (shu tarmoq uchun NAT qoidasi yonida ogohlantirish) |
 | `traffic` | hisoblagichlarga bir toʻda murojaat yuboradi |
 | `nginx-stopped` | nginx ni toʻxtatadi, shuning uchun domen testlari xato beradi |
@@ -317,6 +320,15 @@ Qoida pve-gateway’ning oʻz zanjiriga (`PVEGW_POST`) yoziladi: `-s NET -o IF !
 - **Boshqa vositalarning NAT’i:** `POSTROUTING` dagi pve-gateway’ga tegishli boʻlmagan va shu trafikka mos keladigan source NAT qoidalari (Proxmox SDN’dagi *SNAT* opsiyasi, `/etc/network/interfaces` dagi `post-up ... MASQUERADE` qatori) Tarmoq yorligʻida va Debug’da ogohlantirish sifatida koʻrsatiladi. Ular hech qachon oʻzgartirilmaydi; pve-gateway qoidasi birinchi ishlaydi.
 - **Qoldirish yoki bekor qilish:** WAN interfeysidagi oʻzgarishni 60 soniya ichida tasdiqlash kerak (pastga qarang).
 - **Oldindan koʻrish:** saqlashdan oldin yaratilgan iptables qatorlari koʻrsatiladi.
+
+## Koʻprik manzillari
+
+**Tarmoq** yorligʻida mavjud koʻpriklarga qoʻshimcha IPv4 manzillar qoʻshish mumkin - `vmbr1` da ikkinchi mehmon tarmogʻi, `vmbr0` da yana bir ommaviy IP. pve-gateway faqat shu manzilni qoʻshadi yoki olib tashlaydi (`ip addr add|del`) va gratuitous ARP yuboradi, shunda qoʻshnilar uni darhol bilib oladi. Tarmoq hech qachon qayta ishga tushirilmaydi va `/etc/network/interfaces` hech qachon tahrirlanmaydi.
+
+- **Qayta yuklashdan keyin:** manzillar `/etc/network/interfaces.d/pve-gateway` ga `iface vmbrN` bloklari sifatida yoziladi, ifupdown2 ularni asosiy fayl bilan birlashtiradi (asosiy faylda Proxmox’dagi kabi `source /etc/network/interfaces.d/*` boʻlishi kerak). Bundan tashqari, pve-gateway yetishmayotgan manzillarni ishga tushganda va har bir necha daqiqada, masalan `ifreload -a` yoki Proxmox’ning *Apply Configuration*idan keyin qayta qoʻshadi. Debug har bir manzilni `ifquery` koʻrsatadimi yoki yoʻqligini koʻrsatadi.
+- **Tekshiruvlar:** manzil toʻgʻri va tarmoq yoki broadcast manzili emas; u hali xostda yoʻq; uning tarmogʻi boshqa interfeys tarmogʻi bilan kesishmaydi; boshqa hech bir qurilma unga ARP orqali javob bermaydi (*Boshqa qurilma javob bersa ham qoʻshish*ni faqat u qurilma endi yoʻq boʻlsa belgilang).
+- **Qoldirish yoki bekor qilish:** manzilni olib tashlash, oʻchirish yoki oʻzgartirish, shuningdek WAN koʻprigiga manzil qoʻshish himoya bekapini oladi va 60 soniya ichida tasdiqlanishi kerak.
+- **Himoya:** veb interfeys ochilgan manzil, oʻz DHCP serverining shlyuzi va chiquvchi NAT’ning SNAT manzilini olib tashlab boʻlmaydi. pve-gateway qoʻshmagan manzillarga hech qachon tegilmaydi.
 
 ## Oʻz DHCP serveri
 
@@ -401,7 +413,7 @@ Har bir oʻzgarish bir xil bosqichlardan oʻtadi, shuning uchun muvaffaqiyatsiz 
 
 Agar bosqich muvaffaqiyatsiz boʻlsa, allaqachon qoʻllangan qismlar oldingi konfiguratsiyaga qaytariladi va xato nima ishlamaganini aytadi. Agar qaytarish ham muvaffaqiyatsiz boʻlsa, xato buni ham aytadi, tafsilotlar Debug jurnalida.
 
-**Qoldirish yoki bekor qilish:** fayrvol oʻzgarishlari va WAN interfeysidagi chiquvchi NAT oʻzgarishlari 60 soniya vaqtinchalik boʻladi. Har bir yorliqdagi banner **Saqlab qolish** va **Hozir orqaga qaytarish** tugmalari bilan teskari sanoqni koʻrsatadi. Taymer serverda ishlaydi, shuning uchun brauzer yopilsa yoki aloqa uzilsa ham oldingi holat qaytadi. Oʻzgarish qoldirilmaguncha `config.json` oldingi qiymatni saqlaydi, shuning uchun qayta ishga tushirish ham uni qaytaradi.
+**Qoldirish yoki bekor qilish:** fayrvol oʻzgarishlari, WAN interfeysidagi chiquvchi NAT oʻzgarishlari va koʻprik manzillari oʻzgarishlari 60 soniya vaqtinchalik boʻladi. Har bir yorliqdagi banner **Saqlab qolish** va **Hozir orqaga qaytarish** tugmalari bilan teskari sanoqni koʻrsatadi. Taymer serverda ishlaydi, shuning uchun brauzer yopilsa yoki aloqa uzilsa ham oldingi holat qaytadi. Oʻzgarish qoldirilmaguncha `config.json` oldingi qiymatni saqlaydi, shuning uchun qayta ishga tushirish ham uni qaytaradi.
 
 **Oldindan koʻrish:** fayrvolning «Qoʻllash» oynasi va NAT oynasi nima oʻzgarishini koʻrsatadi. API’da oʻzgarishga `?dry_run=1` qoʻshing (`/api/rules`, `/api/nat`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`): farqlar (maxfiy maʼlumotlar yashirilgan), qoʻllanadigan qismlar, test natijalari va yaratilgan fayllar qaytariladi. Hech narsa oʻzgarmaydi.
 
@@ -454,7 +466,7 @@ Nusxalar xostda `/etc/pve-gateway/backups` da saqlanadi (papka 0700, fayllar 060
 
 Boshqa joyda saqlash uchun nusxani yuklab oling. pve-gateway ni yangi xostga koʻchirish ham shunday: u yerga oʻrnating, faylni yuklang va tiklang.
 
-**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, oʻz DHCP serveri, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
+**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, koʻprik manzillari, oʻz DHCP serveri, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
 - **Hech qachon tiklanmaydi:** xostga bogʻliq sozlamalar (port, interfeysning TLS sertifikati, fayl yoʻllari).
 - **Fayrvol:** tiklangan va yoqilgan fayrvolni, har qanday fayrvol oʻzgarishi kabi, 60 s ichida tasdiqlash kerak.
 - **Kirishdan mahrum boʻlishdan himoya:** kirishni yopib qoʻyadigan veb interfeys sozlamalari rad etiladi.

@@ -244,6 +244,9 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `foreign-dnat` | puts another DNAT rule above our hook (warning) |
 | `dhcp-port-busy` | another DHCP server listens on UDP 67 on all interfaces (native DHCP refuses to start) |
 | `rogue-dhcp` | a second DHCP server answers on `vmbr1` (shown by Check for other DHCP servers) |
+| `ip-conflict` | another device answers ARP for `10.10.20.254` on `vmbr1` (adding that address is refused) |
+| `net-drift` | a network reload drops the bridge addresses pve-gateway added (the watchdog adds them back) |
+| `no-ifupdown2` | classic ifupdown instead of ifupdown2 (bridge addresses are not written to interfaces.d) |
 | `nat-foreign-overlap` | adds an SDN-style SNAT for `10.20.30.0/24` out of `vmbr0` (warning next to a NAT rule for that network) |
 | `traffic` | sends a burst of hits to the counters |
 | `nginx-stopped` | stops nginx, so domain tests fail |
@@ -317,6 +320,15 @@ The rule goes into pve-gateway's own chain (`PVEGW_POST`): `-s NET -o IF ! -d NE
 - **Other tools' NAT:** source NAT rules in `POSTROUTING` that pve-gateway doesn't own (Proxmox SDN's *SNAT* option, a `post-up ... MASQUERADE` line in `/etc/network/interfaces`) that match the same traffic are shown as warnings on the Network tab and in Debug. They are never changed; pve-gateway's rule runs first.
 - **Keep or revert:** a change on the WAN interface must be confirmed within 60 s (see below).
 - **Preview:** saving shows the generated iptables lines first.
+
+## Bridge addresses
+
+The **Network** tab can add extra IPv4 addresses to existing bridges - a second guest network on `vmbr1`, another public IP on `vmbr0`. pve-gateway adds or removes only that one address (`ip addr add|del`) and sends a gratuitous ARP, so neighbours learn it at once. Networking is never restarted, and `/etc/network/interfaces` is never edited.
+
+- **After a reboot:** the addresses are written to `/etc/network/interfaces.d/pve-gateway` as `iface vmbrN` stanzas, which ifupdown2 merges with the main file (the main file must contain `source /etc/network/interfaces.d/*`, as Proxmox's does). pve-gateway also adds missing addresses when it starts and every few minutes, for example after `ifreload -a` or Proxmox's *Apply Configuration*. Debug shows whether `ifquery` lists each address.
+- **Checks:** the address is valid and not the network or broadcast address; it isn't on the host yet; its network doesn't overlap another interface's; and no other device answers ARP for it (tick *Add even if another device answers* only if that device is gone).
+- **Keep or revert:** removing, disabling or changing an address, or adding one on the WAN bridge, takes a safety backup and must be confirmed within 60 s.
+- **Protected:** the address you opened the UI through, a native DHCP gateway and an outbound NAT SNAT address can't be removed. Addresses pve-gateway didn't add are never touched.
 
 ## Native DHCP
 
@@ -401,7 +413,7 @@ Every change goes through the same steps, so a failed change leaves the host as 
 
 If a step fails, the parts already applied go back to the previous configuration and the error says what failed. If going back fails too, the error says that as well, and the Debug log has the details.
 
-**Keep or revert:** firewall changes and outbound NAT changes on the WAN interface are temporary for 60 seconds. A banner on every tab shows the countdown with **Keep** and **Revert now**. The timer runs on the server, so a closed browser or a lost connection still brings back the previous state. Until you keep the change, `config.json` holds the previous value, so a restart brings it back too.
+**Keep or revert:** firewall changes, outbound NAT changes on the WAN interface and bridge address changes are temporary for 60 seconds. A banner on every tab shows the countdown with **Keep** and **Revert now**. The timer runs on the server, so a closed browser or a lost connection still brings back the previous state. Until you keep the change, `config.json` holds the previous value, so a restart brings it back too.
 
 **Preview:** the firewall's Apply dialog and the NAT dialog list what will change. In the API, add `?dry_run=1` to a change (`/api/rules`, `/api/nat`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`) to get the differences (secrets hidden), the parts it would apply, the test results and the generated files. Nothing is changed.
 
@@ -455,7 +467,7 @@ Copies are kept on the host in `/etc/pve-gateway/backups` (folder 0700, files 06
 
 Download a copy to keep it somewhere else. That's also how you move pve-gateway to a new host: install it there, upload the file, restore.
 
-**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, native DHCP, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
+**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, bridge addresses, native DHCP, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
 - **Never restored:** host-specific settings (listen port, the UI's TLS certificate, file paths).
 - **Firewall:** a restored, enabled firewall must be confirmed within 60 s, like any firewall change.
 - **Lock-out guard:** web UI access settings that would lock you out are refused.
