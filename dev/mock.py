@@ -52,6 +52,7 @@ SCENARIOS = {
     "forward-drop": "set FORWARD policy to DROP",
     "pvefw-first": "move pve-firewall's jump above ours in FORWARD",
     "foreign-dnat": "insert someone else's DNAT rule at the top of PREROUTING",
+    "nat-foreign-overlap": "add an SDN-style SNAT for 10.20.30.0/24 out of vmbr0 to POSTROUTING (the sample host already masquerades 10.10.10.0/24 there)",
     "traffic": "simulate a burst of incoming connections on all rules",
     "nginx-stopped": "stop nginx (domains stop answering)",
     "nginx-test-fails": "make the next `nginx -t` fail (shows the automatic rollback)",
@@ -483,6 +484,8 @@ server {
                 flt["FORWARD"] = ["-j PVEFW-FORWARD"] + [r for r in flt["FORWARD"] if r != "-j PVEFW-FORWARD"]
             elif name == "foreign-dnat":
                 nat["PREROUTING"].insert(0, "-p tcp -m tcp --dport 8443 -j DNAT --to-destination 10.10.10.99:443")
+            elif name == "nat-foreign-overlap":
+                nat["POSTROUTING"].append("-s 10.20.30.0/24 -o vmbr0 -j SNAT --to-source 192.168.1.50")
             elif name == "traffic":
                 self._bump(st, burst=True)
             elif name == "nginx-stopped":
@@ -582,6 +585,12 @@ server {
             c = st["counters"].setdefault("nat|PVEGW_PRE|" + rule, [0, 0])
             c[0] += pk
             c[1] += pk * random.randint(52, 1400)
+        if self._hooked(st, "nat", "POSTROUTING", "PVEGW_POST"):  # guests opening connections to the internet
+            for rule in st["tables"]["nat"]["chains"].get("PVEGW_POST", []):
+                if "gw:nat:" in rule and (burst or random.random() < 0.5):
+                    c = st["counters"].setdefault("nat|PVEGW_POST|" + rule, [0, 0])
+                    c[0] += random.randint(5, 40) if burst else random.randint(1, 3)
+                    c[1] += c[0] and random.randint(60, 600)
 
     def c_iptables(self, st, a, data):
         if a == ["--version"]:

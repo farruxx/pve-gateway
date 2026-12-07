@@ -242,6 +242,7 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `forward-drop` | sets the FORWARD policy to DROP |
 | `pvefw-first` | moves pve-firewall's jump above ours (warning) |
 | `foreign-dnat` | puts another DNAT rule above our hook (warning) |
+| `nat-foreign-overlap` | adds an SDN-style SNAT for `10.20.30.0/24` out of `vmbr0` (warning next to a NAT rule for that network) |
 | `traffic` | sends a burst of hits to the counters |
 | `nginx-stopped` | stops nginx, so domain tests fail |
 | `nginx-test-fails` | makes the next `nginx -t` fail, showing the rollback |
@@ -300,6 +301,20 @@ Peer changes are applied with `wg syncconf`, so connected clients stay connected
 - **Health** (on each tunnel card and in Debug): the config file, the interface and its administrative state, the listen port, the routes, the systemd unit, the last apply with its error and rollback, and handshakes (information only).
 - **Auto-recovery** (optional, off by default) brings back an interface that disappeared. It waits 1, 5, 15 and 60 minutes between tries, makes at most 6 tries a day, and then sends an alert. Offline peers never cause a restart.
 - **Logging.** The log records who changed what and why, a summary of the change without keys, the exit codes, and the rollback result. Keys never appear in the log, even with verbose logging.
+
+## Outbound NAT
+
+The **Network** tab lets guests on a private network reach the internet with this host's address, without a router VM. A rule has:
+- a **source network** (the guests, e.g. `10.10.10.0/24`);
+- the **outgoing interface** (usually the WAN bridge, e.g. `vmbr0`);
+- **Masquerade** (the interface's current address, fine for DHCP uplinks) or **SNAT** to a fixed address of that interface.
+
+The rule goes into pve-gateway's own chain (`PVEGW_POST`): `-s NET -o IF ! -d NET -m conntrack ! --ctstate DNAT -j MASQUERADE|SNAT`. Traffic inside the network and replies to forwarded ports are left alone. With *forward_accept* on, `PVEGW_FWD` also accepts the guests' outgoing traffic and its replies. The rules come back after a reboot together with the service.
+
+- **Checks:** the interface must exist; the SNAT address must be on it; the source may not contain the host's own address on that interface or be `0.0.0.0/0`; it may not overlap another NAT rule on the same interface or a WireGuard tunnel that already masquerades.
+- **Other tools' NAT:** source NAT rules in `POSTROUTING` that pve-gateway doesn't own (Proxmox SDN's *SNAT* option, a `post-up ... MASQUERADE` line in `/etc/network/interfaces`) that match the same traffic are shown as warnings on the Network tab and in Debug. They are never changed; pve-gateway's rule runs first.
+- **Keep or revert:** a change on the WAN interface must be confirmed within 60 s (see below).
+- **Preview:** saving shows the generated iptables lines first.
 
 ## Network: DHCP, IPAM and DNS (Proxmox SDN)
 
@@ -372,9 +387,9 @@ Every change goes through the same steps, so a failed change leaves the host as 
 
 If a step fails, the parts already applied go back to the previous configuration and the error says what failed. If going back fails too, the error says that as well, and the Debug log has the details.
 
-**Keep or revert:** firewall changes are temporary for 60 seconds. A banner on every tab shows the countdown with **Keep** and **Revert now**. The timer runs on the server, so a closed browser or a lost connection still brings back the previous state. Until you keep the change, `config.json` holds the previous value, so a restart brings it back too.
+**Keep or revert:** firewall changes and outbound NAT changes on the WAN interface are temporary for 60 seconds. A banner on every tab shows the countdown with **Keep** and **Revert now**. The timer runs on the server, so a closed browser or a lost connection still brings back the previous state. Until you keep the change, `config.json` holds the previous value, so a restart brings it back too.
 
-**Preview:** the firewall's Apply dialog lists what will change. In the API, add `?dry_run=1` to a change (`/api/rules`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`) to get the differences (secrets hidden), the parts it would apply, the test results and the generated files. Nothing is changed.
+**Preview:** the firewall's Apply dialog and the NAT dialog list what will change. In the API, add `?dry_run=1` to a change (`/api/rules`, `/api/nat`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`) to get the differences (secrets hidden), the parts it would apply, the test results and the generated files. Nothing is changed.
 
 ## Config: `/etc/pve-gateway/config.json`
 
@@ -426,7 +441,7 @@ Copies are kept on the host in `/etc/pve-gateway/backups` (folder 0700, files 06
 
 Download a copy to keep it somewhere else. That's also how you move pve-gateway to a new host: install it there, upload the file, restore.
 
-**Restore** shows what the backup contains and lets you pick parts: port rules, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
+**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
 - **Never restored:** host-specific settings (listen port, the UI's TLS certificate, file paths).
 - **Firewall:** a restored, enabled firewall must be confirmed within 60 s, like any firewall change.
 - **Lock-out guard:** web UI access settings that would lock you out are refused.

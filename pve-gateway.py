@@ -46,7 +46,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.17.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.18.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -73,6 +73,8 @@ DEFAULTS = {
     # Add ACCEPT rules in FORWARD for forwarded traffic (needed if FORWARD policy is DROP).
     "forward_accept": True,
     "rules": [],
+    # Outbound NAT: guests' networks reach the internet with the host's address (masquerade / SNAT)
+    "nat": [],
     # Domains: nginx reverse proxy (+ optional Let's Encrypt via certbot).
     "domains": [],
     "wildcards": [],  # wildcard certificates via DNS-01 (credentials in <config dir>/dns/<id>.ini)
@@ -173,6 +175,13 @@ def normalize_config(raw):
         except (ApiError, ValueError) as e:
             log("skipping invalid rule %r: %s" % (r.get("name") or r.get("id"), e), "warn")
     cfg["rules"] = rules
+    nat = []
+    for n in cfg.get("nat", []):
+        try:
+            nat.append(validate_nat(n, nat, cfg, n.get("id") if isinstance(n, dict) else None, checks=False))
+        except (ApiError, ValueError) as e:
+            log("skipping invalid NAT rule %r: %s" % (n.get("name") or n.get("source") if isinstance(n, dict) else n, e), "warn")
+    cfg["nat"] = nat
     wildcards = []
     for w in cfg.get("wildcards", []):
         try:
@@ -460,6 +469,67 @@ def validate_rule(data, others, cfg, rid=None):
     return r
 
 
+NAT_MODES = ("masquerade", "snat")
+
+
+def validate_nat(data, others, cfg, nid=None, checks=True):
+    """An outbound NAT rule: guests in `source` reach the network behind `out_iface` with the host's address.
+    checks=False (loading the config) only normalises: an interface that is missing right now must not drop it."""
+    if not isinstance(data, dict):
+        raise ApiError("NAT rule must be an object")
+    n = {"id": nid or uuid.uuid4().hex[:8]}
+    if not re.match(r"^[0-9a-f]{1,16}$", n["id"]):
+        raise ApiError("invalid id")
+    n["name"] = str(data.get("name", "")).strip()
+    if not NAME_RE.match(n["name"]):
+        raise ApiError("name: max 40 chars, letters/digits/space/_.:/@+- only")
+    n["enabled"] = bool(data.get("enabled", True))
+    n["comment"] = " ".join(str(data.get("comment", "") or "").split())[:120]
+    try:
+        src = ipaddress.IPv4Network(str(data.get("source", "")).strip(), strict=False)
+    except ValueError:
+        raise ApiError("source must be an IPv4 network, e.g. 10.10.10.0/24")
+    if src.prefixlen == 0:
+        raise ApiError("source 0.0.0.0/0 would also rewrite the host's own traffic - give the guests' network, "
+                       "e.g. 10.10.10.0/24")
+    n["source"] = str(src)
+    n["out_iface"] = str(data.get("out_iface", "") or "").strip()
+    if not IFACE_RE.match(n["out_iface"]):
+        raise ApiError("choose the outgoing interface (the one towards the internet, e.g. vmbr0)")
+    n["mode"] = str(data.get("mode", "masquerade") or "masquerade").strip().lower()
+    if n["mode"] not in NAT_MODES:
+        raise ApiError("mode must be masquerade or snat")
+    n["snat_ip"] = ""
+    if n["mode"] == "snat":
+        try:
+            n["snat_ip"] = str(ipaddress.IPv4Address(str(data.get("snat_ip", "")).strip()))
+        except ValueError:
+            raise ApiError("SNAT needs the address to use, e.g. 203.0.113.10")
+    if not checks:
+        return n
+    if n["out_iface"] not in list_ifaces():
+        raise ApiError("interface %s does not exist on this host" % n["out_iface"])
+    own = [x for x in host_networks() if x["iface"] == n["out_iface"]]
+    if n["mode"] == "snat" and n["snat_ip"] not in [x["ip"] for x in own]:
+        raise ApiError("%s is not an address of %s - SNAT needs one of: %s" % (
+            n["snat_ip"], n["out_iface"], ", ".join(x["ip"] for x in own) or "(it has no IPv4 address)"))
+    for x in host_networks():
+        if ipaddress.IPv4Address(x["ip"]) in src and x["iface"] == n["out_iface"]:
+            raise ApiError("source %s contains %s, the host's own address on %s - it would rewrite the host's own "
+                           "traffic; give the guests' network" % (n["source"], x["ip"], x["iface"]))
+    if n["enabled"]:
+        for o in others:
+            if o["enabled"] and o["out_iface"] == n["out_iface"] and \
+                    ipaddress.IPv4Network(o["source"]).overlaps(src):
+                raise ApiError("source %s overlaps NAT rule '%s' (%s) on %s" % (
+                    n["source"], o["name"] or o["id"], o["source"], o["out_iface"]))
+        for t in cfg.get("wireguard", {}).get("tunnels", []):
+            if t["enabled"] and t["nat"] and ipaddress.ip_interface(t["address"]).network.overlaps(src):
+                raise ApiError("source %s overlaps WireGuard tunnel %s, which already masquerades its clients"
+                               % (n["source"], t["name"]))
+    return n
+
+
 # --------------------------------------------------------------------------- iptables
 
 def run(cmd, data=None, check_only=False, timeout=30, secret=False):
@@ -544,6 +614,18 @@ def build_ruleset(cfg):
                        % (CH_FWD, t["name"]))
             if t["nat"]:  # guests see the host's bridge address, so they don't need a route back to the VPN
                 nat.append('-A %s -s %s ! -d %s -m comment --comment "gw:wg" -j MASQUERADE' % (CH_POST, net, net))
+    for n in cfg.get("nat", []):
+        if not n["enabled"]:
+            continue
+        # outbound NAT: not for traffic inside the network, and not for replies of forwarded ports (ctstate DNAT)
+        cm = '-m comment --comment "gw:nat:%s"' % n["id"]
+        target = "MASQUERADE" if n["mode"] == "masquerade" else "SNAT --to-source %s" % n["snat_ip"]
+        nat.append("-A %s -s %s -o %s ! -d %s -m conntrack ! --ctstate DNAT %s -j %s"
+                   % (CH_POST, n["source"], n["out_iface"], n["source"], cm, target))
+        if cfg.get("forward_accept", True):
+            flt.append("-A %s -s %s -o %s %s -j ACCEPT" % (CH_FWD, n["source"], n["out_iface"], cm))
+            flt.append("-A %s -d %s -i %s -m conntrack --ctstate RELATED,ESTABLISHED %s -j ACCEPT"
+                       % (CH_FWD, n["source"], n["out_iface"], cm))
     for r in cfg["rules"]:
         if not r["enabled"]:
             continue
@@ -690,6 +772,73 @@ def watchdog():
                 apply_nginx()
         except Exception as e:
             log("watchdog: %s" % e, "error")
+
+
+def nat_counters():
+    """{nat rule id: [packets, bytes]} of the outbound NAT rules (new connections, POSTROUTING sees only those)."""
+    res = {}
+    rc, out = run(["iptables-save", "-c", "-t", "nat"], check_only=True)
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.match(r"^\[(\d+):(\d+)\] -A %s .*gw:nat:([0-9a-f]+)" % CH_POST, line)
+        if m:
+            res[m.group(3)] = [int(m.group(1)), int(m.group(2))]
+    return res
+
+
+def nat_foreign(cfg):
+    """Source NAT rules in POSTROUTING that pve-gateway doesn't own (Proxmox SDN's SNAT, hand-written MASQUERADE)
+    which match the same traffic as one of ours. They are never changed - only shown. Ours run first (hook #1)."""
+    rc, out = run(["iptables-save", "-t", "nat"], check_only=True)
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        if not line.startswith("-A POSTROUTING ") or not re.search(r"-j (MASQUERADE|SNAT)\b", line):
+            continue
+        m_s, m_o = re.search(r"(!\s+)?-s (\S+)", line), re.search(r"(!\s+)?-o (\S+)", line)
+        if (m_s and m_s.group(1)) or (m_o and m_o.group(1)):
+            continue  # negated matches: too loose to compare
+        try:
+            fsrc = ipaddress.IPv4Network(m_s.group(2), strict=False) if m_s else None
+        except ValueError:
+            continue
+        for n in cfg.get("nat", []):
+            if n["enabled"] and (not m_o or m_o.group(2) == n["out_iface"]) and \
+                    (fsrc is None or fsrc.overlaps(ipaddress.IPv4Network(n["source"]))):
+                res.append({"nat": n["id"], "name": n["name"] or n["source"], "rule": line})
+    return res
+
+
+def nat_checks(add, cfg):
+    """Each enabled outbound NAT rule: interface and SNAT address still there, rule loaded, other tools' overlaps."""
+    rules = [n for n in cfg.get("nat", []) if n["enabled"]]
+    if not rules:
+        return
+    ifaces, nets = list_ifaces(), host_networks()
+    rc, out = run(["iptables-save", "-t", "nat"], check_only=True)
+    foreign = nat_foreign(cfg)
+    for n in rules:
+        name = "outbound NAT %s" % (n["name"] or n["source"])
+        if n["out_iface"] not in ifaces:
+            add(name, "fail", "interface %s does not exist - edit the rule on the Network tab" % n["out_iface"])
+        elif n["mode"] == "snat" and n["snat_ip"] not in [x["ip"] for x in nets if x["iface"] == n["out_iface"]]:
+            add(name, "fail", "%s is no longer an address of %s - SNAT sends packets the network can't answer; edit "
+                "the rule or switch it to masquerade" % (n["snat_ip"], n["out_iface"]))
+        elif rc == 0 and "gw:nat:%s" % n["id"] not in out:
+            add(name, "fail", "the rule is not loaded - click Re-apply")
+        else:
+            add(name, "ok", "%s -> %s (masquerade)" % (n["source"], n["out_iface"]) if n["mode"] == "masquerade" else
+                "%s -> %s (SNAT to %s)" % (n["source"], n["out_iface"], n["snat_ip"]))
+        for c in foreign:
+            if c["nat"] == n["id"]:
+                add(name + ": other NAT rule", "warn", "%s - matches the same traffic; the pve-gateway rule runs first, "
+                    "remove the other one if it is not needed" % c["rule"])
+
+
+def nat_needs_confirm(old, new):
+    """Outbound NAT on the WAN interface is kept only when confirmed in time (keep-or-revert)."""
+    wan = {x["iface"] for x in host_networks() if x["wan"]}
+    ob, nb = {n["id"]: n for n in old.get("nat", [])}, {n["id"]: n for n in new.get("nat", [])}
+    touched = [n for i, n in list(ob.items()) + list(nb.items()) if ob.get(i) != nb.get(i)]
+    return any(n["out_iface"] in wan for n in touched)
 
 
 # --------------------------------------------------------------------------- guests / interfaces
@@ -2295,6 +2444,7 @@ def checks():
         if t["enabled"] or t["name"] in WG_STATE:
             for h in wg_health(t):
                 add("WireGuard %s: %s" % (t["name"], h["name"]), h["status"], h["detail"])
+    nat_checks(add, cfg)
     sdn_checks(add)
     bks = list_backups()
     if bks:
@@ -4557,6 +4707,7 @@ BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "pre-change": 20, "u
 # nginx_stream_conf, acme_webroot, letsencrypt_dir, protected_ports) are never taken from a backup
 BACKUP_PARTS = {
     "rules": ("Port rules", ["rules", "forward_accept"]),
+    "nat": ("Outbound NAT", ["nat"]),
     "domains": ("Domains and wildcard certificates", ["domains", "wildcards", "acme_email", "nginx_ipv6", "nginx_http2",
                                                         "nginx_server_tokens", "nginx_session_tickets"]),
     "monitoring": ("Health checks and alerts", ["monitors", "alerts"]),
@@ -4641,7 +4792,7 @@ def make_backup(cfg, secrets=True, certs=False, reason="manual"):
 
 
 def backup_counts(cfg):
-    return {"rules": len(cfg["rules"]), "domains": len(cfg["domains"]), "wildcards": len(cfg["wildcards"]),
+    return {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "domains": len(cfg["domains"]), "wildcards": len(cfg["wildcards"]),
             "monitors": len(cfg["monitors"]), "firewall_rules": len(cfg["firewall"]["rules"]),
             "tunnels": len(cfg["wireguard"]["tunnels"]),
             "peers": sum(len(t["peers"]) for t in cfg["wireguard"]["tunnels"])}
@@ -4717,7 +4868,7 @@ def backup_info(name):
     cfg = normalize_config(raw)
     parts = {}
     for key, (label, _) in BACKUP_PARTS.items():
-        n = {"rules": len(cfg["rules"]), "domains": len(cfg["domains"]) + len(cfg["wildcards"]),
+        n = {"rules": len(cfg["rules"]), "nat": len(cfg["nat"]), "domains": len(cfg["domains"]) + len(cfg["wildcards"]),
              "monitoring": len(cfg["monitors"]), "firewall": len(cfg["firewall"]["rules"]),
              "vpn": len(cfg["wireguard"]["tunnels"])}.get(key)
         parts[key] = {"label": label, "count": n}
@@ -4833,6 +4984,8 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
             new["firewall"] = fw_new
         # a restored, enabled firewall gets the usual keep-or-revert window; the CLI has no browser to confirm in
         confirm = ("firewall",) if "firewall" in parts and fw_window and fw_new["enabled"] else ()
+        if "nat" in parts and fw_window and nat_needs_confirm(old, new):
+            confirm += ("nat",)
         try:
             txn(new, user, "restore of backup %s (%s)" % (name, ", ".join(parts)), old=old, confirm=confirm, undo=undo)
         except ApiError as e:
@@ -4914,7 +5067,7 @@ def backup_loop():
 
 CONFIRM_SECONDS = 60
 PENDING = {}  # component -> {"old": {cfg key: value}, "deadline": ts, "timer": Timer, "token": object, "user", "what"}
-CONFIRMABLE = {"firewall": ("firewall",)}  # component -> the config keys a pending change holds back
+CONFIRMABLE = {"firewall": ("firewall",), "nat": ("nat",)}  # pending part -> the config keys it holds back
 SECRET_FIELDS = ("pass_hash", "telegram_token", "webhook", "private_key", "preshared_key", "psk", "password", "secret")
 
 
@@ -4973,7 +5126,7 @@ def _brief(v, key=""):
 
 
 def _item_label(x):
-    for k in ("name", "domain", "zone", "ext_port", "bridge"):
+    for k in ("name", "domain", "zone", "ext_port", "bridge", "source"):
         if x.get(k):
             return str(x[k])
     return str(x.get("id", "?"))
@@ -5140,7 +5293,9 @@ def txn(new, user, what, old=None, confirm=(), safety=None, dry_run=False, undo=
         old = STATE["cfg"] if old is None else old
         diff = cfg_diff(old, new)
         comps = changed_components(old, new)
-        confirm = [c for c in confirm if c in comps]
+        touched = [c for c in CONFIRMABLE if any(old.get(k) != new.get(k) for k in CONFIRMABLE[c])]
+        # a part changed again while it waits stays on probation: keeping it means confirming the newest state
+        confirm = [c for c in touched if (comps and c in confirm) or c in PENDING]
         if dry_run:
             raise DryRun(txn_preview(old, new, comps, diff, confirm))
         for c in comps:  # dry-run first: a ruleset iptables-restore refuses never reaches the host
@@ -5165,9 +5320,6 @@ def txn(new, user, what, old=None, confirm=(), safety=None, dry_run=False, undo=
             if problems:
                 raise ApiError("%s (restoring the previous configuration also failed: %s)" % (err, "; ".join(problems)), 500)
             raise ApiError(err, 500)
-        for c in list(PENDING):  # the admin changed a pending part again, to something that needs no confirmation
-            if c not in confirm and any(old.get(k) != new.get(k) for k in CONFIRMABLE[c]):
-                _pending_drop(c)
         for c in confirm:
             pending_start(c, old, user, what)
         STATE["cfg"] = new
@@ -5535,6 +5687,13 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/sdn/(zones|vnets)(?:/([a-z][a-z0-9]{1,7}))?(?:/(subnets|ips)(?:/([0-9a-z.-]{1,40}))?)?$", path)
         if m:
             return self.sdn_api(method, m.group(1), m.group(2), m.group(3), m.group(4), user)
+        if path == "/api/nat" and method == "GET":
+            return self.send(200, {"rules": cfg["nat"], "counters": nat_counters(), "conflicts": nat_foreign(cfg),
+                                   "ifaces": list_ifaces(), "networks": host_networks(), "ip_forward": ip_forward_on(),
+                                   "forward_accept": cfg.get("forward_accept", True)})
+        m = re.match(r"^/api/nat(?:/([0-9a-f]{1,16}))?$", path)
+        if m:
+            return self.nat_api(method, m.group(1), user)
         if path == "/api/firewall" and method == "GET":
             return self.send(200, dict(fw_state(cfg), client_ip=self.client_ip()))
         if path == "/api/firewall" and method == "PUT":
@@ -5903,6 +6062,35 @@ class Handler(BaseHTTPRequestHandler):
         if want:
             issue_cert(dom["id"])
         return self.send(200, {"ok": True, "cert": want})
+
+    def nat_api(self, method, nid, user):
+        with LOCK:
+            cfg = STATE["cfg"]
+            rules = list(cfg["nat"])
+            idx = next((i for i, n in enumerate(rules) if n["id"] == nid), None) if nid else None
+            if nid and idx is None:
+                raise ApiError("NAT rule not found", 404)
+            others = [n for n in rules if n["id"] != nid]
+            if method == "POST" and not nid:
+                n = validate_nat(self.body(), others, cfg)
+                rules.append(n)
+            elif method == "PUT" and nid:
+                n = validate_nat(self.body(), others, cfg, nid)
+                rules[idx] = n
+            elif method == "DELETE" and nid:
+                n = rules.pop(idx)
+            else:
+                raise ApiError("method not allowed", 405)
+            new = dict(cfg, nat=rules)
+            what = "%s outbound NAT %s" % ({"POST": "added", "PUT": "changed", "DELETE": "removed"}[method],
+                                           n["name"] or n["source"])
+            try:
+                res = txn(new, user, what, confirm=("nat",) if nat_needs_confirm(cfg, new) else (), dry_run=self.dry_run())
+            except DryRun as e:  # the preview also lists other tools' SNAT rules that match the same traffic
+                e.preview["conflicts"] = [c for c in nat_foreign(new) if c["nat"] == n["id"]] if method != "DELETE" else []
+                raise
+        return self.send(200, {"ok": True, "pending": res["pending"],
+                               "conflicts": [c for c in nat_foreign(new) if c["nat"] == n["id"]] if method != "DELETE" else []})
 
     def wireguard_api(self, method, path, tid, pid, config, user):
         with LOCK:  # validate -> apply -> save as one step: two edits at once can't overwrite each other
@@ -7698,6 +7886,55 @@ I18N = {
     "update nginx (no configuration workaround)": ["обновите nginx (обойти настройками нельзя)", "nginx ni yangilang (sozlamalar bilan chetlab oʻtib boʻlmaydi)"],
     "update nginx, or turn TLS session tickets off in Settings > Domains (nginx)": ["обновите nginx или выключите TLS session tickets в Настройки > Домены (nginx)", "nginx ni yangilang yoki Sozlamalar > Domenlar (nginx) da TLS session tickets ni oʻchiring"],
     "update nginx (affects domains with an HTTPS upstream)": ["обновите nginx (затрагивает домены с HTTPS-бэкендом)", "nginx ni yangilang (HTTPS upstream boʻlgan domenlarga taʼsir qiladi)"],
+    # Outbound NAT
+    "Outbound NAT": ["Исходящий NAT", "Chiquvchi NAT"],
+    "+ NAT rule": ["+ Правило NAT", "+ NAT qoidasi"],
+    "New NAT rule": ["Новое правило NAT", "Yangi NAT qoidasi"],
+    "Edit NAT rule": ["Изменить правило NAT", "NAT qoidasini tahrirlash"],
+    "Guests on a private network reach the internet with this host's address. Masquerade uses the interface's current address, SNAT a fixed one. Traffic inside the network and replies to forwarded ports are left alone.": ["Гости из частной сети выходят в интернет с адресом этого хоста. Masquerade использует текущий адрес интерфейса, SNAT - фиксированный. Трафик внутри сети и ответы на проброшенные порты не затрагиваются.", "Xususiy tarmoqdagi mehmonlar internetga shu xost manzili bilan chiqadi. Masquerade interfeysning joriy manzilini, SNAT esa belgilangan manzilni ishlatadi. Tarmoq ichidagi trafik va yoʻnaltirilgan portlarga javoblar oʻzgarmaydi."],
+    "Source network": ["Исходная сеть", "Manba tarmogʻi"],
+    "Source network (the guests)": ["Исходная сеть (гости)", "Manba tarmogʻi (mehmonlar)"],
+    "Out via": ["Выход через", "Chiqish"],
+    "Out via interface": ["Выход через интерфейс", "Chiqish interfeysi"],
+    "Address": ["Адрес", "Manzil"],
+    "Masquerade": ["Masquerade", "Masquerade"],
+    "Masquerade (the interface's address)": ["Masquerade (адрес интерфейса)", "Masquerade (interfeys manzili)"],
+    "SNAT (a fixed address)": ["SNAT (фиксированный адрес)", "SNAT (belgilangan manzil)"],
+    "SNAT address": ["Адрес SNAT", "SNAT manzili"],
+    "New connections": ["Новые соединения", "Yangi ulanishlar"],
+    "optional, e.g. guests": ["необязательно, например guests", "ixtiyoriy, masalan guests"],
+    "{0} active": ["активно: {0}", "{0} ta faol"],
+    "A change on the internet-facing interface must be confirmed within 60 s, or it is reverted.": ["Изменение на интерфейсе в сторону интернета нужно подтвердить за 60 с, иначе оно будет отменено.", "Internetga qaragan interfeysdagi oʻzgarishni 60 soniya ichida tasdiqlash kerak, aks holda u bekor qilinadi."],
+    "The new outbound NAT is active.": ["Новый исходящий NAT активен.", "Yangi chiquvchi NAT faol."],
+    "Apply the NAT rule?": ["Применить правило NAT?", "NAT qoidasini qoʻllaysizmi?"],
+    "Delete this NAT rule?": ["Удалить это правило NAT?", "Bu NAT qoidasini oʻchirasizmi?"],
+    "It takes effect now.": ["Изменение вступает в силу сразу.", "Oʻzgarish darhol kuchga kiradi."],
+    "It takes effect now. Confirm within 60 s, or the previous NAT rules come back.": ["Изменение вступает в силу сразу. Подтвердите его за 60 с, иначе вернутся прежние правила NAT.", "Oʻzgarish darhol kuchga kiradi. Uni 60 soniya ichida tasdiqlang, aks holda oldingi NAT qoidalari qaytadi."],
+    "Other NAT rule for {0}": ["Другое правило NAT для {0}", "{0} uchun boshqa NAT qoidasi"],
+    "Other NAT rule for the same traffic: {0}": ["Другое правило NAT для того же трафика: {0}", "Shu trafik uchun boshqa NAT qoidasi: {0}"],
+    "{0} - matches the same traffic; the pve-gateway rule runs first, remove the other one if it is not needed": ["{0} - совпадает с тем же трафиком; правило pve-gateway срабатывает первым, удалите другое, если оно не нужно", "{0} - shu trafikka mos keladi; pve-gateway qoidasi birinchi ishlaydi, kerak boʻlmasa boshqasini oʻchiring"],
+    "net.ipv4.ip_forward is off": ["net.ipv4.ip_forward выключен", "net.ipv4.ip_forward oʻchiq"],
+    "Guests can not reach the internet through this host - click Re-apply on the Ports tab.": ["Гости не могут выйти в интернет через этот хост - нажмите «Применить заново» на вкладке Порты.", "Mehmonlar bu xost orqali internetga chiqa olmaydi - Portlar yorligʻida «Qayta qoʻllash»ni bosing."],
+    "outbound NAT {0}": ["исходящий NAT {0}", "chiquvchi NAT {0}"],
+    "outbound NAT {0}: other NAT rule": ["исходящий NAT {0}: другое правило NAT", "chiquvchi NAT {0}: boshqa NAT qoidasi"],
+    "{0} -> {1} (masquerade)": ["{0} -> {1} (masquerade)", "{0} -> {1} (masquerade)"],
+    "{0} -> {1} (SNAT to {2})": ["{0} -> {1} (SNAT на {2})", "{0} -> {1} ({2} ga SNAT)"],
+    "interface {0} does not exist - edit the rule on the Network tab": ["интерфейса {0} нет - измените правило на вкладке Сеть", "{0} interfeysi yoʻq - qoidani Tarmoq yorligʻida tahrirlang"],
+    "{0} is no longer an address of {1} - SNAT sends packets the network can't answer; edit the rule or switch it to masquerade": ["{0} больше не адрес {1} - SNAT отправляет пакеты, на которые сеть не сможет ответить; измените правило или переключите его на masquerade", "{0} endi {1} manzili emas - SNAT tarmoq javob bera olmaydigan paketlar yuboradi; qoidani tahrirlang yoki masquerade ga oʻtkazing"],
+    "the rule is not loaded - click Re-apply": ["правило не загружено - нажмите «Применить заново»", "qoida yuklanmagan - «Qayta qoʻllash»ni bosing"],
+    "NAT rule must be an object": ["правило NAT должно быть объектом", "NAT qoidasi obyekt boʻlishi kerak"],
+    "NAT rule not found": ["правило NAT не найдено", "NAT qoidasi topilmadi"],
+    "source must be an IPv4 network, e.g. 10.10.10.0/24": ["источник должен быть сетью IPv4, например 10.10.10.0/24", "manba IPv4 tarmogʻi boʻlishi kerak, masalan 10.10.10.0/24"],
+    "source 0.0.0.0/0 would also rewrite the host's own traffic - give the guests' network, e.g. 10.10.10.0/24": ["источник 0.0.0.0/0 изменил бы и собственный трафик хоста - укажите сеть гостей, например 10.10.10.0/24", "0.0.0.0/0 manbasi xostning oʻz trafigini ham oʻzgartiradi - mehmonlar tarmogʻini kiriting, masalan 10.10.10.0/24"],
+    "choose the outgoing interface (the one towards the internet, e.g. vmbr0)": ["выберите исходящий интерфейс (в сторону интернета, например vmbr0)", "chiquvchi interfeysni tanlang (internet tomonidagi, masalan vmbr0)"],
+    "mode must be masquerade or snat": ["режим должен быть masquerade или snat", "rejim masquerade yoki snat boʻlishi kerak"],
+    "SNAT needs the address to use, e.g. 203.0.113.10": ["для SNAT нужен адрес, например 203.0.113.10", "SNAT uchun manzil kerak, masalan 203.0.113.10"],
+    "interface {0} does not exist on this host": ["интерфейса {0} на этом хосте нет", "bu xostda {0} interfeysi yoʻq"],
+    "{0} is not an address of {1} - SNAT needs one of: {2}": ["{0} - не адрес {1}; для SNAT нужен один из: {2}", "{0} {1} manzili emas - SNAT uchun quyidagilardan biri kerak: {2}"],
+    "source {0} contains {1}, the host's own address on {2} - it would rewrite the host's own traffic; give the guests' network": ["источник {0} содержит {1} - собственный адрес хоста на {2}; это изменило бы трафик самого хоста, укажите сеть гостей", "{0} manbasi {1} ni oʻz ichiga oladi - bu {2} dagi xostning oʻz manzili; xostning oʻz trafigi oʻzgarib ketadi, mehmonlar tarmogʻini kiriting"],
+    "source {0} overlaps NAT rule '{1}' ({2}) on {3}": ["источник {0} пересекается с правилом NAT '{1}' ({2}) на {3}", "{0} manbasi {3} dagi '{1}' ({2}) NAT qoidasi bilan kesishadi"],
+    "source {0} overlaps WireGuard tunnel {1}, which already masquerades its clients": ["источник {0} пересекается с туннелем WireGuard {1}, который уже маскирует своих клиентов", "{0} manbasi WireGuard {1} tunneli bilan kesishadi, u allaqachon oʻz mijozlarini maskalaydi"],
+    "before a change": ["перед изменением", "oʻzgarishdan oldin"],
     # Transactions and confirmation
     "cannot take the safety backup, nothing was changed: {0}": ["не удалось сделать страховочный бэкап, ничего не изменено: {0}", "himoya bekapini yaratib boʻlmadi, hech narsa oʻzgarmadi: {0}"],
     "nothing to confirm - the change was already reverted or kept": ["нечего подтверждать - изменение уже отменено или сохранено", "tasdiqlanadigan narsa yoʻq - oʻzgarish allaqachon bekor qilingan yoki saqlangan"],
@@ -7990,7 +8227,16 @@ INDEX_HTML = r"""<!doctype html>
       this host's bridge address, so they need no route back to the VPN. The WireGuard port is opened in pve-gateway's firewall automatically.</p>
   </main>
   <main id="view-network" hidden>
-    <div class="sub-head" style="margin-top:0"><h2>Network: DHCP, IPAM &amp; DNS</h2><span id="sdnState"></span><span class="spacer"></span>
+    <div class="sub-head" style="margin-top:0"><h2>Outbound NAT</h2><span id="natState"></span><span class="spacer"></span>
+      <button type="button" id="natAdd">+ NAT rule</button></div>
+    <p class="muted small">Guests on a private network reach the internet with this host's address. Masquerade uses the interface's
+      current address, SNAT a fixed one. Traffic inside the network and replies to forwarded ports are left alone.</p>
+    <p id="natErr" class="err"></p>
+    <ul id="natChecks" class="checks card" hidden></ul>
+    <div class="card scroll" id="natBox" hidden><table>
+      <thead><tr><th>On</th><th>Name</th><th>Source network</th><th>Out via</th><th>Address</th><th class="num">New connections</th><th></th></tr></thead>
+      <tbody id="natRows"></tbody></table></div>
+    <div class="sub-head"><h2>Network: DHCP, IPAM &amp; DNS</h2><span id="sdnState"></span><span class="spacer"></span>
       <button type="button" id="sdnInstall" hidden>Install dnsmasq</button>
       <button type="button" id="sdnNewZone" class="ghost" hidden>+ Zone</button></div>
     <p id="sdnMsg" class="muted small"></p>
@@ -8223,6 +8469,25 @@ INDEX_HTML = r"""<!doctype html>
       <label class="check"><input type="checkbox" name="snat" checked> SNAT (internet through this host)</label>
     </div>
     <p id="sdnSErr" class="err"></p>
+    <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="natDlg">
+  <form id="natForm" class="form">
+    <h2 id="natTitle">New NAT rule</h2>
+    <div class="grid">
+      <label>Name<input name="name" maxlength="40" placeholder="optional, e.g. guests"></label>
+      <label>Source network (the guests)<input name="source" list="natNets" placeholder="10.10.10.0/24" spellcheck="false"></label>
+      <label>Out via interface<select name="out_iface"></select></label>
+      <label>Address<select name="mode"><option value="masquerade">Masquerade (the interface's address)</option><option value="snat">SNAT (a fixed address)</option></select></label>
+      <label class="snat-only">SNAT address<select name="snat_ip"></select></label>
+      <label class="wide">Comment<input name="comment" maxlength="120" placeholder="optional"></label>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+    </div>
+    <datalist id="natNets"></datalist>
+    <p class="muted small">A change on the internet-facing interface must be confirmed within 60 s, or it is reverted.</p>
+    <p id="natFErr" class="err"></p>
     <div class="actions"><button type="button" class="ghost" data-close>Cancel</button><button type="submit">Save</button></div>
   </form>
 </dialog>
@@ -8464,7 +8729,7 @@ button.net:hover{border-color:var(--muted)}button.net.wan{border-color:var(--acc
 form > .hint{margin:12px 0 0}
 #wcFields:empty{display:none}
 .names a{color:var(--fg);text-decoration:none;font-weight:500}.names a:hover{text-decoration:underline}
-.names .alias{display:block;color:var(--muted);font-size:12px}
+.names .alias{display:block;color:var(--muted);font-size:12px}.warn-text{color:var(--warn)}
 .pending-bar{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:12px;border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 #view-network .sub-head{flex-wrap:wrap}#view-network .sub-head button{white-space:nowrap}
 tr.sub td:first-child{padding-left:22px}#sdnZones td .chip{margin-left:6px;font-family:inherit}
@@ -8649,7 +8914,7 @@ async function load() {
 }
 
 // ---- changes waiting for confirmation (firewall, ...): applied now, reverted by the server unless kept in time
-const PEND_TEXT = {firewall: 'The new firewall is active.'};
+const PEND_TEXT = {firewall: 'The new firewall is active.', nat: 'The new outbound NAT is active.'};
 let PEND = [], pendTick = null, PEND_LEFT = {};
 function loadPending() { return api('GET', '/api/pending').then(r => setPending(r.pending)).catch(() => {}); }
 function setPending(list) {
@@ -8679,7 +8944,7 @@ function tickPending() {
     const b = PEND_LEFT[p.component];
     if (b) b.textContent = Math.max(0, Math.ceil((p.until - now) / 1000));
   }
-  if (PEND.some(p => p.until < now - 1500)) loadPending().then(() => view === 'security' && loadFirewall(true));
+  if (PEND.some(p => p.until < now - 1500)) loadPending().then(pendingReload);
   if (!PEND.length && pendTick) { clearInterval(pendTick); pendTick = null; }
 }
 async function endPending(comp, action) {
@@ -8687,7 +8952,11 @@ async function endPending(comp, action) {
     if (r.problems && r.problems.length) flash(r.problems.join('; '), true); }
   catch (e) { flash(e.message, true); }
   await loadPending();
+  pendingReload();
+}
+function pendingReload() {  // the page shows the state that is active again
   if (view === 'security') loadFirewall(true);
+  if (view === 'network') loadNat();
 }
 
 function netLabel(iface) {
@@ -9500,7 +9769,80 @@ $('#wgInstall').onclick = async () => { if (!await ask('Install WireGuard?', 'Ru
 // ---- Network: Proxmox SDN (zones, VNets, subnets with DHCP, IPAM, DNS)
 let SDN = null, sdnZEdit = null, sdnSEdit = null, sdnSVnet = null, sdnErr = '';
 const sdnState = s => s ? el('span', {class: 'chip warn', textContent: s, title: 'not applied yet - click Apply SDN changes'}) : null;
+// ---- outbound NAT (Network tab)
+let NAT = null, natEditing = null;
+async function loadNat() {
+  try { NAT = await api('GET', '/api/nat'); renderNat(); $('#natErr').textContent = ''; } catch (e) { $('#natErr').textContent = e.message; }
+}
+function natIfaceLabel(i) {
+  const ips = NAT.networks.filter(n => n.iface === i);
+  return i + (ips.length ? ' — ' + ips.map(n => n.ip).join(', ') : '') + (ips.some(n => n.wan) ? ' · WAN' : '');
+}
+function renderNat() {
+  const on = NAT.rules.filter(n => n.enabled);
+  $('#natState').replaceChildren(on.length ? el('span', {class: 'chip ok', textContent: on.length + ' active'}) : el('span', {class: 'chip', textContent: 'none'}));
+  $('#natBox').hidden = !NAT.rules.length;
+  const items = [];
+  if (on.length && !NAT.ip_forward) items.push({status: 'fail', name: 'net.ipv4.ip_forward is off', detail: 'Guests can not reach the internet through this host - click Re-apply on the Ports tab.'});
+  for (const c of NAT.conflicts) items.push({status: 'warn', name: 'Other NAT rule for ' + c.name, detail: c.rule + ' - matches the same traffic; the pve-gateway rule runs first, remove the other one if it is not needed'});
+  $('#natChecks').hidden = !items.length; renderChecks($('#natChecks'), items);
+  $('#natRows').replaceChildren(...NAT.rules.map(n => {
+    const c = NAT.counters[n.id];
+    return el('tr', {class: n.enabled ? '' : 'off'},
+      el('td', {}, el('input', {type: 'checkbox', class: 'switch', checked: n.enabled, title: n.enabled ? 'Disable' : 'Enable',
+        onchange: async e => { if (await askToggle(e, 'outbound NAT ' + (n.name || n.source))) saveNat(n.id, Object.assign({}, n, {enabled: e.target.checked})); }})),
+      el('td', {class: 'names'}, el('b', {class: 'no-tr', textContent: n.name || '—'}), n.comment ? el('span', {class: 'alias no-tr', textContent: n.comment}) : null),
+      el('td', {class: 'mono', textContent: n.source}),
+      el('td', {class: 'mono', textContent: n.out_iface}),
+      el('td', {}, n.mode === 'snat' ? el('span', {class: 'mono', textContent: 'SNAT ' + n.snat_ip}) : el('span', {textContent: 'Masquerade'})),
+      el('td', {class: 'num small', textContent: c ? c[0] + ' · ' + fmtBytes(c[1]) : '—'}),
+      el('td', {class: 'num'},
+        el('button', {class: 'link', textContent: 'Edit', onclick: () => openNat(n)}),
+        el('button', {class: 'link del', textContent: 'Delete', onclick: () => saveNat(n.id, null)})));
+  }));
+}
+function natSnatIps() {
+  const f = $('#natForm'), cur = f.snat_ip.value || (natEditing && natEditing.snat_ip);
+  f.snat_ip.replaceChildren(...NAT.networks.filter(n => n.iface === f.out_iface.value).map(n => el('option', {value: n.ip, textContent: n.ip})));
+  if (cur && [...f.snat_ip.options].some(o => o.value === cur)) f.snat_ip.value = cur;
+  f.querySelector('.snat-only').hidden = f.mode.value !== 'snat';
+}
+function openNat(n) {
+  natEditing = n; const f = $('#natForm'); $('#natFErr').textContent = '';
+  $('#natTitle').textContent = n ? 'Edit NAT rule' : 'New NAT rule';
+  f.out_iface.replaceChildren(...NAT.ifaces.map(i => el('option', {value: i, textContent: natIfaceLabel(i)})));
+  const wan = (NAT.networks.find(x => x.wan) || {}).iface;
+  $('#natNets').replaceChildren(...NAT.networks.filter(x => !x.wan).map(x => el('option', {value: x.network, label: x.iface})));
+  f.name.value = n ? n.name : ''; f.source.value = n ? n.source : ''; f.out_iface.value = n ? n.out_iface : wan || NAT.ifaces[0] || '';
+  f.mode.value = n ? n.mode : 'masquerade'; f.comment.value = n ? n.comment : ''; f.enabled.checked = n ? n.enabled : true;
+  f.snat_ip.value = ''; natSnatIps(); $('#natDlg').showModal();
+}
+async function saveNat(id, data) {
+  const url = id ? '/api/nat/' + id : '/api/nat', method = data === null ? 'DELETE' : id ? 'PUT' : 'POST';
+  let pv;
+  try { pv = await api(method, url + '?dry_run=1', data || undefined); }
+  catch (e) { if ($('#natDlg').open) $('#natFErr').textContent = e.message; else flash(e.message, true); loadNat(); return false; }
+  const extra = previewBox(pv);
+  for (const c of pv.conflicts || []) extra.append(el('p', {class: 'small warn-text', textContent: 'Other NAT rule for the same traffic: ' + c.rule}));
+  const title = data === null ? 'Delete this NAT rule?' : 'Apply the NAT rule?';
+  const text = (pv.confirm || []).includes('nat') ? 'It takes effect now. Confirm within 60 s, or the previous NAT rules come back.' : 'It takes effect now.';
+  if (!await ask(title, text, data === null ? 'Delete' : 'Apply', data === null, extra)) { loadNat(); return false; }
+  try { await api(method, url, data || undefined); flash('Saved'); }
+  catch (e) { if ($('#natDlg').open) $('#natFErr').textContent = e.message; else flash(e.message, true); loadNat(); return false; }
+  loadNat(); loadPending(); return true;
+}
+$('#natAdd').onclick = () => openNat(null);
+$('#natForm').out_iface.addEventListener('change', natSnatIps);
+$('#natForm').mode.addEventListener('change', natSnatIps);
+$('#natForm').addEventListener('submit', async e => {
+  e.preventDefault(); const f = e.target;
+  const data = {name: f.name.value.trim(), source: f.source.value.trim(), out_iface: f.out_iface.value, mode: f.mode.value,
+    snat_ip: f.mode.value === 'snat' ? f.snat_ip.value : '', comment: f.comment.value.trim(), enabled: f.enabled.checked};
+  if (await saveNat(natEditing && natEditing.id, data)) $('#natDlg').close();
+});
+
 async function loadNetwork() {
+  loadNat();
   try { SDN = await api('GET', '/api/sdn'); renderNetwork(); } catch (e) { $('#sdnMsg').textContent = e.message; }
   if (SDN && SDN.job && SDN.job.state === 'pending' && view === 'network') setTimeout(loadNetwork, 1000);  // apply / install running
 }
@@ -9651,7 +9993,7 @@ for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.c
 
 // ---- backups (Settings)
 let BK = null, bkName = null;
-const BK_TYPES = {manual: 'manual', daily: 'daily', 'pre-restore': 'before restore', upload: 'uploaded'};
+const BK_TYPES = {manual: 'manual', daily: 'daily', 'pre-restore': 'before restore', 'pre-change': 'before a change', upload: 'uploaded'};
 async function loadBackups() {
   try { BK = await api('GET', '/api/backups'); renderBackups(); } catch (e) { $('#bkErr').textContent = e.message; }
 }
