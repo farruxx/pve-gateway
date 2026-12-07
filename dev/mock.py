@@ -57,6 +57,7 @@ SCENARIOS = {
     "ip-conflict": "another device (a forgotten router) answers ARP for 10.10.20.254 on vmbr1",
     "net-drift": "a network reload (ifreload -a) drops the addresses pve-gateway added to bridges (the watchdog adds them back)",
     "no-ifupdown2": "the host has classic ifupdown instead of ifupdown2 (interfaces.d is not used for bridge addresses)",
+    "dns-port-busy": "another DNS server (named) listens on port 53 on all addresses",
     "nat-foreign-overlap": "add an SDN-style SNAT for 10.20.30.0/24 out of vmbr0 to POSTROUTING (the sample host already masquerades 10.10.10.0/24 there)",
     "traffic": "simulate a burst of incoming connections on all rules",
     "nginx-stopped": "stop nginx (domains stop answering)",
@@ -497,6 +498,8 @@ server {
                 st["addrs"] = {}
             elif name == "no-ifupdown2":
                 st["no_ifupdown2"] = True
+            elif name == "dns-port-busy":
+                st["dns_busy"] = True
             elif name == "nat-foreign-overlap":
                 nat["POSTROUTING"].append("-s 10.20.30.0/24 -o vmbr0 -j SNAT --to-source 192.168.1.50")
             elif name == "traffic":
@@ -849,6 +852,14 @@ server {
         procs = "p" in (a[0] if a else "")
         lines = list(SS_LINES)
         lines += [("udp", "UNCONN", "0.0.0.0:%d" % self._wg_port(n), "") for n in st["wg"]["up"]]
+        dn = st.get("dns", {})
+        for i, ip in enumerate(dn.get("listen", []) if dn.get("active") else []):
+            lines += [("udp", "UNCONN", "%s:53" % ip, 'users:(("dnsmasq",pid=4300,fd=%d))' % (4 + 2 * i)),
+                      ("tcp", "LISTEN", "%s:53" % ip, 'users:(("dnsmasq",pid=4300,fd=%d))' % (5 + 2 * i))]
+        lines.append(("udp", "UNCONN", "127.0.0.53%lo:53", 'users:(("systemd-resolve",pid=612,fd=13))'))
+        if st.get("dns_busy"):
+            lines += [("udp", "UNCONN", "0.0.0.0:53", 'users:(("named",pid=930,fd=512))'),
+                      ("tcp", "LISTEN", "0.0.0.0:53", 'users:(("named",pid=930,fd=513))')]
         d = st.get("dhcp", {})
         lines += [("udp", "UNCONN", "0.0.0.0%%%s:67" % b, 'users:(("dnsmasq",pid=%d,fd=4))' % (4100 + i))
                   for i, (b, u) in enumerate(sorted(d.get("units", {}).items())) if u.get("active")]
@@ -1160,6 +1171,8 @@ server {
         unit = a[a.index("-u") + 1] if "-u" in a else ""
         if unit.startswith("wg-quick@"):
             return 0, st["wg"].get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
+        if unit == "pvegw-dns":
+            return 0, st.get("dns", {}).get("journal", "-- No entries --"), False
         if unit.startswith("pvegw-dhcp@"):
             return 0, st.get("dhcp", {}).get("journal", {}).get(unit.split("@", 1)[1], "-- No entries --"), False
         return 0, "-- No entries --", False
@@ -1214,6 +1227,8 @@ server {
             return 0, "", False
         if a[-1].startswith("pvegw-dhcp@"):
             return self._dhcp_unit(st, a)
+        if a[-1] in ("pvegw-dns", "pvegw-dns.service"):
+            return self._dns_unit(st, a)
         if a[-1].startswith("dnsmasq@") and a[0] == "is-active" and not self._sdn(st)["dnsmasq"]:
             return 4, "inactive", False
         if a[-1].startswith("wg-quick@"):
@@ -1672,6 +1687,62 @@ server {
             st = self._load()
         time.sleep(0.2)
         return st.get("arp_conflict", {}).get(ip)
+
+    def _dns_unit(self, st, a):
+        d, verb = st.setdefault("dns", {"active": False, "enabled": False}), a[0]
+        if verb == "is-active":
+            return (0, "active", False) if d.get("active") else (3, "failed" if d.get("failed") else "inactive", False)
+        if verb in ("enable", "disable"):
+            d["enabled"] = verb == "enable"
+            if "--now" in a:
+                d["active"] = verb == "enable"
+            return 0, "", True
+        if verb == "stop":
+            d["active"] = False
+            return 0, "", True
+        if verb == "reload":
+            return (0, "", False) if d.get("active") else (1, "Job for pvegw-dns.service failed: the unit is not active.", False)
+        if verb in ("start", "restart"):
+            unit = self.path_for("/etc/systemd/system/pvegw-dns.service")
+            m = re.search(r"dnsmasq -k -C (\S+)", open(unit).read() if os.path.exists(unit) else "")
+            conf = open(m.group(1)).read() if m and os.path.exists(m.group(1)) else ""
+            if not conf or st.get("dns_busy"):
+                d.update(active=False, failed=True, journal="dnsmasq: failed to create listening socket for port 53: Address already in use"
+                         if conf else "dnsmasq: cannot read the config file")
+                return 1, "Job for pvegw-dns.service failed because the control process exited with error code.", True
+            listen = [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("listen-address=")]
+            d.update(active=True, failed=False, listen=listen[0].split(",") if listen else [],
+                     journal="dnsmasq: started, version 2.90 cachesize %s\ndnsmasq: using nameserver %s" % (
+                         next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("cache-size=")), "150"),
+                         ", ".join(l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("server="))))
+            return 0, "", True
+        return 1, "(mock) unsupported systemctl call", False
+
+    def dns_query(self, server, name, qtype=1):
+        """Our pvegw-dns: local names from its hosts file, everything else 'from upstream'."""
+        with self.lock:
+            st = self._load()
+        d = st.get("dns", {})
+        if not d.get("active") or server not in d.get("listen", []):
+            raise OSError("timed out")
+        unit = open(self.path_for("/etc/systemd/system/pvegw-dns.service")).read()
+        conf = open(re.search(r"dnsmasq -k -C (\S+)", unit).group(1)).read()
+        hosts = next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("addn-hosts=")), "")
+        domain = next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("domain=")), "")
+        names = {}
+        for line in open(hosts).read().splitlines() if hosts and os.path.exists(hosts) else []:
+            f = line.split()
+            if len(f) >= 2:
+                for n in (f[1], f[1] + "." + domain if domain and "." not in f[1] else None):
+                    if n:
+                        names.setdefault(n, []).append(f[0])
+        if name in names:
+            return 0, [ip for ip in names[name] if (":" in ip) == (qtype == 28)]
+        if domain and (name == domain or name.endswith("." + domain)):
+            return 3, []
+        if "." not in name:
+            return 3, []
+        return 0, (["93.184.215.14"] if qtype == 1 else ["2606:2800:21f:cb07:6820:80da:af6b:8b2c"])
 
     def c_dhcp_release(self, st, a, data):
         if len(a) < 3:

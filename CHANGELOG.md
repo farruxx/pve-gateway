@@ -4,6 +4,18 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.22.0 - 2026-12-07
+- DNS server for guests on the Network tab: a caching dnsmasq (`pvegw-dns.service`) on the addresses of the bridges
+  you choose, separate from the DHCP instances (they keep `port=0`). Upstream servers (default: the host's),
+  cache size, conditional forwarding (`domain = server`, reverse zones too), local records, a local domain, and the
+  hostnames of native DHCP reservations (reloaded without a restart when reservations change).
+- DNS redirect per bridge: guests' DNS to other servers is answered by this one (`gw:dns` DNAT in `PVEGW_PRE`).
+- Checks: refuses the WAN bridge (open resolver) unless allowed, a loop to itself, and other programs on port 53
+  (all addresses, or ours); `dnsmasq --test` before applying. The host firewall lets DNS in on these bridges.
+- A lookup test on the tab and a health check (a real query) in Debug, plus the config, names and journal.
+- Native DHCP dialog: "use this host's DNS server" fills in the bridge's address.
+- Backup part "DNS server"; `install.sh uninstall` removes the unit; new mock scenario `dns-port-busy`.
+
 ## 1.21.0 - 2026-12-07
 - Bridge addresses on the Network tab: extra IPv4 addresses on existing bridges (a second guest network on vmbr1,
   another public IP on vmbr0). Only that one address is added or removed (`ip addr add|del`), followed by a

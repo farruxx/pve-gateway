@@ -52,7 +52,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.21.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.22.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -83,6 +83,9 @@ DEFAULTS = {
     "nat": [],
     # Extra IPv4 addresses on bridges (also written to /etc/network/interfaces.d/pve-gateway)
     "bridge_ips": [],
+    # DNS server for guests (pvegw-dns: dnsmasq on the chosen bridges' addresses)
+    "dns": {"enabled": False, "bridges": [], "upstream": [], "cache_size": 1000, "domain": "", "forwards": [], "hosts": [],
+            "dhcp_names": True, "redirect": [], "log_queries": False, "allow_wan": False},
     # Native DHCP: one dnsmasq per bridge (pvegw-dhcp@<bridge>), with reservations
     "dhcp": {"networks": []},
     # Domains: nginx reverse proxy (+ optional Let's Encrypt via certbot).
@@ -199,6 +202,11 @@ def normalize_config(raw):
         except (ApiError, ValueError) as e:
             log("skipping invalid bridge address %r: %s" % (b.get("cidr") if isinstance(b, dict) else b, e), "warn")
     cfg["bridge_ips"] = bips
+    try:
+        cfg["dns"] = validate_dns(dict(DEFAULTS["dns"], **(cfg.get("dns") if isinstance(cfg.get("dns"), dict) else {})), cfg, checks=False)
+    except ApiError as e:
+        log("DNS server settings invalid (%s) - DNS server off" % e, "error")
+        cfg["dns"] = json.loads(json.dumps(DEFAULTS["dns"]))
     dhcp = {"networks": []}
     for n in (cfg.get("dhcp") or {}).get("networks", []) if isinstance(cfg.get("dhcp"), dict) else []:
         try:
@@ -639,6 +647,7 @@ def build_ruleset(cfg):
                        % (CH_FWD, t["name"]))
             if t["nat"]:  # guests see the host's bridge address, so they don't need a route back to the VPN
                 nat.append('-A %s -s %s ! -d %s -m comment --comment "gw:wg" -j MASQUERADE' % (CH_POST, net, net))
+    nat += dns_redirect_rules(cfg)
     for n in cfg.get("nat", []):
         if not n["enabled"]:
             continue
@@ -2474,6 +2483,7 @@ def checks():
     nat_checks(add, cfg)
     bridge_ips_checks(add, cfg)
     dhcp_checks(add, cfg)
+    dns_checks(add, cfg)
     sdn_checks(add)
     bks = list_backups()
     if bks:
@@ -2627,7 +2637,11 @@ def sections():
         {"title": "Config " + conf_file(), "text": json.dumps(safe_cfg, indent=2)},
         {"title": "wg show (keys hidden)", "text": re.sub(r"(private key|preshared key): \S+", r"\1: (hidden)",
                                                            sh(["wg", "show"])[1]) if cfg["wireguard"]["tunnels"] else "(no tunnels)"},
-    ] + ([{"title": "Bridge addresses: %s" % BRIDGE_IPS_FILE, "text": _read(host_path(BRIDGE_IPS_FILE)) or "(not written)"}]
+    ] + ([{"title": "DNS server: %s" % dns_conf_path(), "text": _read(dns_conf_path()) or "(not written)"},
+          {"title": "DNS server: names (%s)" % dns_hosts_path(), "text": _read(dns_hosts_path()) or "(none)"},
+          {"title": "DNS server: journalctl -u %s" % DNS_UNIT, "text": dns_journal(40) or "(empty)"},
+          {"title": "Port 53 (DNS servers on this host)", "text": sh(["ss", "-Hlntup", "sport", "=", ":53"])[1]}]
+         if cfg["dns"]["enabled"] else []) + ([{"title": "Bridge addresses: %s" % BRIDGE_IPS_FILE, "text": _read(host_path(BRIDGE_IPS_FILE)) or "(not written)"}]
          + [{"title": "ifquery %s" % br, "text": sh(["ifquery", br])[1]} for br in sorted({b["bridge"] for b in cfg["bridge_ips"]})]
          if cfg["bridge_ips"] else []) + [x for n in cfg["dhcp"]["networks"] for x in (
         {"title": "DHCP %s: %s" % (n["bridge"], dhcp_conf_path(n["bridge"])), "text": _read(dhcp_conf_path(n["bridge"])) or "(not written)"},
@@ -3370,6 +3384,8 @@ def fw_safety(cfg):
         rules += [("ACCEPT", "udp", ["67"], "", "safety: DHCP on %s" % v, v) for v in sdn_dhcp_vnets()]
         rules += [("ACCEPT", "udp", ["67"], "", "safety: DHCP on %s" % n["bridge"], n["bridge"])
                   for n in cfg.get("dhcp", {}).get("networks", []) if n["enabled"]]
+        if cfg.get("dns", {}).get("enabled"):  # the guests' DNS server on this host
+            rules += [("ACCEPT", p, ["53"], "", "safety: DNS on %s" % b, b) for b in cfg["dns"]["bridges"] for p in ("udp", "tcp")]
     return rules
 
 
@@ -5791,6 +5807,393 @@ def bridge_ips_checks(add, cfg):
             add(name, "ok", "active and in %s" % BRIDGE_IPS_FILE)
 
 
+# --------------------------------------------------------------------------- dns
+# A caching DNS server for the guests: one more dnsmasq, `pvegw-dns.service`, listening only on the chosen bridges'
+# addresses (port 53). It forwards to upstream servers (and per-domain servers), answers local names (static records
+# and native DHCP reservations) and can catch guests' DNS to other servers (redirect). The DHCP instances keep port=0,
+# so turning DNS on or off never touches DHCP.
+
+DNS_UNIT, DNS_UNIT_PATH = "pvegw-dns", "/etc/systemd/system/pvegw-dns.service"
+DNS_MARK = "# pve-gateway managed DNS"
+
+
+def dns_conf_path():
+    return os.path.join(CONF_DIR, "dns-server", "dnsmasq.conf")
+
+
+def dns_hosts_path():
+    return os.path.join(CONF_DIR, "dns-server", "hosts")
+
+
+def dns_unit_text():
+    return """# Generated by pve-gateway - DNS server for guests (Network tab)
+[Unit]
+Description=pve-gateway DNS server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/dnsmasq --test -C %s
+ExecStart=/usr/sbin/dnsmasq -k -C %s
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""" % (dns_conf_path(), dns_conf_path())
+
+
+def _dns_server(v, what):
+    """An upstream server: IPv4 / IPv6 address, optionally #port (dnsmasq syntax)."""
+    v = str(v).strip()
+    addr, _, port = v.partition("#")
+    try:
+        ipaddress.ip_address(addr)
+    except ValueError:
+        raise ApiError("%s: %s is not an IP address (optionally with #port, e.g. 10.0.0.53#5353)" % (what, v))
+    if port and not (port.isdigit() and 0 < int(port) < 65536):
+        raise ApiError("%s: invalid port in %s" % (what, v))
+    return v
+
+
+def _dns_name(v, what):
+    v = str(v or "").strip().lower().rstrip(".")
+    if not HOSTNAME_RE.match(v):
+        raise ApiError("%s: %s is not a valid DNS name" % (what, v or "(empty)"))
+    return v
+
+
+def dns_listen(cfg, dns=None):
+    """[(bridge, ip)] this DNS server listens on: every IPv4 address of the chosen bridges."""
+    dns = dns or cfg["dns"]
+    return [(x["iface"], x["ip"]) for b in dns["bridges"] for x in bridge_networks(b)]
+
+
+def validate_dns(data, cfg, checks=True):
+    if not isinstance(data, dict):
+        raise ApiError("DNS settings must be an object")
+    d = {"enabled": bool(data.get("enabled", False)), "allow_wan": bool(data.get("allow_wan", False)),
+         "dhcp_names": bool(data.get("dhcp_names", True)), "log_queries": bool(data.get("log_queries", False))}
+    d["bridges"] = []
+    for b in _as_list(data.get("bridges", [])):
+        b = str(b).strip()
+        if b and not IFACE_RE.match(b):
+            raise ApiError("invalid interface name %s" % b)
+        if b and b not in d["bridges"]:
+            d["bridges"].append(b)
+    d["redirect"] = [b for b in (str(x).strip() for x in _as_list(data.get("redirect", []))) if b]
+    for b in d["redirect"]:
+        if b not in d["bridges"]:
+            raise ApiError("DNS redirect on %s needs the DNS server to listen on %s too" % (b, b))
+    d["upstream"] = [_dns_server(x, "upstream") for x in _as_list(data.get("upstream", [])) if str(x).strip()][:8]
+    try:
+        d["cache_size"] = int(data.get("cache_size", 1000))
+    except (TypeError, ValueError):
+        raise ApiError("cache size must be a number")
+    if not 0 <= d["cache_size"] <= 10000:
+        raise ApiError("cache size must be 0-10000 entries")
+    d["domain"] = _dns_name(data["domain"], "local domain") if str(data.get("domain") or "").strip() else ""
+    d["forwards"] = []
+    for f in data.get("forwards", []) or []:
+        if not isinstance(f, dict):
+            raise ApiError("a conditional forward must be an object")
+        dom = _dns_name(f.get("domain"), "conditional forward")
+        servers = [_dns_server(x, "conditional forward %s" % dom) for x in _as_list(f.get("servers", [])) if str(x).strip()]
+        if not servers:
+            raise ApiError("conditional forward %s: give at least one server" % dom)
+        if any(x["domain"] == dom for x in d["forwards"]):
+            raise ApiError("conditional forward %s is listed twice" % dom)
+        d["forwards"].append({"domain": dom, "servers": servers[:4]})
+    d["hosts"] = []
+    for h in data.get("hosts", []) or []:
+        if not isinstance(h, dict):
+            raise ApiError("a host record must be an object")
+        name = _dns_name(h.get("name"), "host record")
+        try:
+            ip = str(ipaddress.ip_address(str(h.get("ip", "")).strip()))
+        except ValueError:
+            raise ApiError("host record %s: %s is not an IP address" % (name, h.get("ip")))
+        d["hosts"].append({"name": name, "ip": ip})
+    d["forwards"], d["hosts"] = d["forwards"][:100], d["hosts"][:1000]
+    if not checks or not d["enabled"]:
+        return d
+    if not d["bridges"]:
+        raise ApiError("choose at least one bridge the DNS server listens on")
+    wan = {x["iface"] for x in host_networks() if x["wan"]}
+    for b in d["bridges"]:
+        if b not in list_ifaces():
+            raise ApiError("interface %s does not exist on this host" % b)
+        if not bridge_networks(b):
+            raise ApiError("bridge %s has no IPv4 address to listen on" % b)
+        if b in wan and not d["allow_wan"]:
+            raise ApiError("%s is the WAN interface - a DNS server there answers the internet (open resolver, used for "
+                           "attacks); tick \"Allow on the WAN interface\" only if a firewall limits it" % b)
+    if not d["upstream"]:
+        d["upstream"] = host_resolvers()
+    own = {ip for _, ip in dns_listen(cfg, d)}
+    for s in d["upstream"] + [x for f in d["forwards"] for x in f["servers"]]:
+        if s.partition("#")[0] in own:
+            raise ApiError("%s is this DNS server itself - it would ask itself in a loop" % s)
+    if not dnsmasq_present():
+        raise ApiError(DNSMASQ_MISSING)
+    busy = dns_port_conflicts(cfg, d)
+    if busy:
+        raise ApiError(busy[0])
+    return d
+
+
+def dns_hosts_text(cfg):
+    """Static records + native DHCP reservation names (hostname and hostname.<domain>, which dnsmasq adds)."""
+    d = cfg["dns"]
+    lines = ["%s %s" % (h["ip"], h["name"]) for h in d["hosts"]]
+    if d["dhcp_names"]:
+        static = {h["name"] for h in d["hosts"]}
+        for n in cfg.get("dhcp", {}).get("networks", []):
+            if n["enabled"]:
+                lines += ["%s %s" % (r["ip"], r["hostname"]) for r in n["reservations"] if r["hostname"] and r["hostname"] not in static]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def build_dns(cfg):
+    d = cfg["dns"]
+    ips = [ip for _, ip in dns_listen(cfg)]
+    lines = [DNS_MARK, "# Generated by pve-gateway %s - managed on the Network tab; changes here are overwritten." % VERSION,
+             "listen-address=%s" % ",".join(ips), "bind-interfaces", "no-resolv", "no-hosts",
+             "domain-needed", "bogus-priv", "cache-size=%d" % d["cache_size"], "addn-hosts=%s" % dns_hosts_path()]
+    lines += ["server=%s" % s for s in d["upstream"]]
+    for f in d["forwards"]:  # also reverse zones, e.g. 10.in-addr.arpa
+        lines += ["server=/%s/%s" % (f["domain"], s) for s in f["servers"]]
+    if d["domain"]:
+        lines += ["local=/%s/" % d["domain"], "domain=%s" % d["domain"], "expand-hosts"]
+    for b in d["bridges"]:
+        lines.append("no-dhcp-interface=%s" % b)  # DHCP stays with pvegw-dhcp@<bridge>
+    if d["log_queries"]:
+        lines.append("log-queries")
+    lines += ["pid-file=/run/pvegw-dns.pid", "log-facility=-"]
+    return "\n".join(lines) + "\n"
+
+
+def dns_unit_state():
+    rc, out = sh(["systemctl", "is-active", DNS_UNIT])
+    lines = out.strip().splitlines()
+    st = lines[-1].strip() if lines and not lines[-1].startswith("(") else ("active" if rc == 0 else "inactive")
+    for _ in range(10):
+        if st not in ("activating", "deactivating", "reloading"):
+            break
+        time.sleep(0.5)
+        rc, out = sh(["systemctl", "is-active", DNS_UNIT])
+        st = out.strip().splitlines()[-1].strip() if out.strip() else "inactive"
+    return st
+
+
+def dns_journal(n=8):
+    rc, out = sh(["journalctl", "-u", DNS_UNIT, "-n", str(n), "--no-pager", "-o", "cat"])
+    return out.strip() if rc == 0 else ""
+
+
+def dns_port_users():
+    """Who listens on port 53: [{"proto", "addr", "proc"}]."""
+    rc, out = sh(["ss", "-Hlntup", "sport", "=", ":53"])
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.search(r"\s(\[?[0-9a-fA-F:.*]+\]?)(?:%\S+)?:53\s", " " + line + " ")
+        if not m:
+            continue
+        p = re.search(r'users:\(\("([^"]+)"', line)
+        res.append({"proto": line.split()[0], "addr": m.group(1).strip("[]"), "proc": p.group(1) if p else "?"})
+    return res
+
+
+def dns_port_conflicts(cfg, d=None):
+    d = d or cfg["dns"]
+    ours = dns_unit_state() == "active"
+    mine = {ip for _, ip in dns_listen(cfg, d)} | {ip for _, ip in (dns_listen(cfg) if cfg["dns"]["enabled"] else [])}
+    out, seen = [], set()
+    for u in dns_port_users():
+        if u["addr"] in ("0.0.0.0", "*", "::") and (u["proc"], "*") not in seen:
+            seen.add((u["proc"], "*"))
+            out.append("%s listens on port 53 on all addresses - stop it, or make it listen on specific addresses "
+                       "(for systemd-resolved its stub on 127.0.0.53 is fine)" % u["proc"])
+        elif u["addr"] in mine and not (ours and u["proc"] == "dnsmasq") and (u["proc"], u["addr"]) not in seen:
+            seen.add((u["proc"], u["addr"]))
+            out.append("%s already answers DNS on %s - stop it first" % (u["proc"], u["addr"]))
+    return out
+
+
+def _test_dns(cfg):
+    if not cfg["dns"]["enabled"] or DRY_RUN:
+        return None
+    if not dnsmasq_present():
+        return DNSMASQ_MISSING
+    d = tempfile.mkdtemp(prefix="pvegw-dns-")
+    try:
+        p = os.path.join(d, "c")
+        atomic_write(p, build_dns(cfg).replace(dns_hosts_path(), os.path.join(d, "h")), 0o600)
+        atomic_write(os.path.join(d, "h"), dns_hosts_text(cfg), 0o600)
+        rc, out = run(["dnsmasq", "--test", "-C", p], check_only=True)
+        return None if rc == 0 else "dnsmasq --test (DNS): %s" % out[-300:]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _dns_view(cfg):
+    return (build_dns(cfg), dns_hosts_text(cfg)) if cfg["dns"]["enabled"] else None
+
+
+def apply_dns(new, old=None, user="system", what="config change"):
+    """Start / restart / reload (hosts only) / stop pvegw-dns. Returns error or None."""
+    if DRY_RUN:
+        if new["dns"]["enabled"]:
+            log("[dry-run] would write %s:\n%s" % (dns_conf_path(), build_dns(new).rstrip()))
+        return None
+    if not new["dns"]["enabled"]:
+        if os.path.exists(dns_conf_path()) or dns_unit_state() in ("active", "failed"):
+            run(["systemctl", "disable", "--now", DNS_UNIT])
+            for p in (dns_conf_path(), dns_hosts_path()):
+                if os.path.exists(p):
+                    os.remove(p)
+            log("%s: stopped the DNS server (%s)" % (user, what))
+        return None
+    if not dnsmasq_present():
+        return DNSMASQ_MISSING
+    up = host_path(DNS_UNIT_PATH)
+    if _read(up) != dns_unit_text():
+        atomic_write(up, dns_unit_text(), 0o644)
+        run(["systemctl", "daemon-reload"])
+    conf, hosts = build_dns(new), dns_hosts_text(new)
+    cur_conf, cur_hosts, state = _read(dns_conf_path()), _read(dns_hosts_path()), dns_unit_state()
+    if conf == cur_conf and hosts == (cur_hosts or "") and state == "active":
+        return None
+    atomic_write(dns_hosts_path(), hosts, 0o644, 0o700)
+    atomic_write(dns_conf_path(), conf, 0o644, 0o700)
+    if conf == cur_conf and state == "active":
+        rc, out = run(["systemctl", "reload", DNS_UNIT])
+        action = "reloaded its names"
+    else:
+        rc, out = run(["systemctl", "restart", DNS_UNIT])
+        action = "started" if state != "active" else "restarted"
+        if rc == 0:
+            run(["systemctl", "enable", DNS_UNIT])
+    state = dns_unit_state() if rc == 0 else "failed"
+    if state != "active":
+        j = dns_journal()
+        why = out.strip()[-200:] or state
+        return ("the DNS server did not start (%s): %s" % (why, j.splitlines()[-1])) if j else \
+            "the DNS server did not start (%s)" % why
+    log("%s: DNS server %s (%s)" % (user, action, what))
+    return None
+
+
+def _dns_artifact(o, n):
+    if not n["dns"]["enabled"]:
+        return "(DNS server stopped and its config removed)\n"
+    return "# %s\n%s\n# %s\n%s" % (dns_conf_path(), build_dns(n), dns_hosts_path(), dns_hosts_text(n) or "(no names)\n")
+
+
+def dns_redirect_rules(cfg):
+    """nat PREROUTING lines that send guests' DNS for other servers to ours. Deliberately not --dst-type LOCAL:
+    these packets are addressed to someone else (8.8.8.8, ...) - only DNS (port 53) from the chosen bridges."""
+    d = cfg.get("dns") or {}
+    if not d.get("enabled"):
+        return []
+    out = []
+    for br in d.get("redirect", []):
+        ips = [x["ip"] for x in bridge_networks(br)]
+        if not ips:
+            continue
+        for p in ("udp", "tcp"):
+            out.append('-A %s -i %s -p %s -m %s --dport 53 ! -d %s -m comment --comment "gw:dns" -j DNAT --to-destination %s'
+                       % (CH_PRE, br, p, p, ips[0], ips[0]))
+    return out
+
+
+def dns_query(server, name, qtype=1, timeout=2.0):
+    """One DNS question over UDP -> (rcode, [answers]) - for the Test button and the health check."""
+    if MOCK:
+        try:
+            return MOCK.dns_query(server, name, qtype)
+        except OSError as e:
+            raise ApiError("no answer from %s: %s" % (server, e), 502)
+    qid = random.getrandbits(16)
+    q = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + b"".join(
+        bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\0" + struct.pack("!HH", qtype, 1)
+    s = socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (server, 53))
+        data = s.recv(4096)
+    except OSError as e:
+        raise ApiError("no answer from %s: %s" % (server, e), 502)
+    finally:
+        s.close()
+    if len(data) < 12 or struct.unpack("!H", data[:2])[0] != qid:
+        raise ApiError("invalid answer from %s" % server, 502)
+    flags, qd, an = struct.unpack("!HHH", data[2:8])
+    pos = 12
+
+    def skip_name(p):
+        while p < len(data):
+            ln = data[p]
+            if ln == 0:
+                return p + 1
+            if ln >= 0xC0:
+                return p + 2
+            p += ln + 1
+        return p
+    for _ in range(qd):
+        pos = skip_name(pos) + 4
+    answers = []
+    for _ in range(an):
+        pos = skip_name(pos)
+        if pos + 10 > len(data):
+            break
+        t, _, _, ln = struct.unpack("!HHIH", data[pos:pos + 10])
+        rd = data[pos + 10:pos + 10 + ln]
+        pos += 10 + ln
+        if t == 1 and ln == 4:
+            answers.append(socket.inet_ntoa(rd))
+        elif t == 28 and ln == 16:
+            answers.append(str(ipaddress.IPv6Address(rd)))
+    return flags & 0xF, answers
+
+
+DNS_RCODES = {0: "ok", 2: "server failure", 3: "no such name", 5: "refused"}
+
+
+def dns_status(cfg):
+    d = cfg["dns"]
+    st = dns_unit_state() if d["enabled"] else "off"
+    return {"state": st, "listen": [{"bridge": b, "ip": ip} for b, ip in dns_listen(cfg)] if d["enabled"] else [],
+            "journal": dns_journal() if st not in ("active", "off") else "",
+            "names": len(dns_hosts_text(cfg).splitlines()) if d["enabled"] else 0}
+
+
+def dns_checks(add, cfg):
+    d = cfg["dns"]
+    if not d["enabled"]:
+        return
+    s = dns_status(cfg)
+    if s["state"] != "active":
+        add("DNS server", "fail", "the instance is %s - see Debug > DNS server; journal: %s" % (
+            s["state"], (s["journal"].splitlines() or ["(empty)"])[-1]))
+        return
+    if not s["listen"]:
+        add("DNS server", "fail", "none of %s has an IPv4 address - guests can't reach it" % ", ".join(d["bridges"]))
+        return
+    ip = s["listen"][0]["ip"]
+    try:
+        rc, ans = dns_query(ip, "proxmox.com")
+        add("DNS server", "ok" if rc == 0 and ans else "warn",
+            "answers on %s; proxmox.com -> %s" % (", ".join(x["ip"] for x in s["listen"]), ", ".join(ans)) if rc == 0 and ans else
+            "answers on %s, but proxmox.com gives: %s - check the upstream servers" % (ip, DNS_RCODES.get(rc, "error %d" % rc)))
+    except ApiError as e:
+        add("DNS server", "fail", "running, but %s - check the firewall and the listen addresses" % e)
+    for msg in dns_port_conflicts(cfg):
+        add("DNS server: port 53", "fail", msg)
+
+
 # --------------------------------------------------------------------------- updates
 
 UPDATE = {"latest": None, "changes": [], "checked": None, "error": None, "running": False, "started": None}
@@ -5915,6 +6318,7 @@ BACKUP_PARTS = {
     "nat": ("Outbound NAT", ["nat"]),
     "dhcp": ("Native DHCP (settings and reservations)", ["dhcp"]),
     "bridge_ips": ("Bridge addresses", ["bridge_ips"]),
+    "dns": ("DNS server", ["dns"]),
     "domains": ("Domains and wildcard certificates", ["domains", "wildcards", "acme_email", "nginx_ipv6", "nginx_http2",
                                                         "nginx_server_tokens", "nginx_session_tickets"]),
     "monitoring": ("Health checks and alerts", ["monitors", "alerts"]),
@@ -6469,6 +6873,7 @@ COMPONENTS = (
     ("nginx", lambda o, n: _nginx_view(o) != _nginx_view(n), lambda n, o, u, w: apply_nginx(n), None, None,
      lambda o, n: "\n".join(x for x in (_nginx_view(n) or ("(no nginx config)",)) if x)),
     ("dhcp", lambda o, n: o["dhcp"] != n["dhcp"], lambda n, o, u, w: apply_dhcp(n, o, u, w), None, _test_dhcp, _dhcp_artifact),
+    ("dns", lambda o, n: _dns_view(o) != _dns_view(n), lambda n, o, u, w: apply_dns(n, o, u, w), None, _test_dns, _dns_artifact),
     ("firewall", _fw_changed, lambda n, o, u, w: apply_fw(n, o["firewall"]), None, _test_fw, lambda o, n: _fw_artifact(n)),
     ("fail2ban", lambda o, n: o["fail2ban"] != n["fail2ban"], lambda n, o, u, w: apply_f2b(n), None, None,
      lambda o, n: json.dumps(n["fail2ban"], indent=2) + "\n"),
@@ -6919,6 +7324,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"rules": cfg["nat"], "counters": nat_counters(), "conflicts": nat_foreign(cfg),
                                    "ifaces": list_ifaces(), "networks": host_networks(), "ip_forward": ip_forward_on(),
                                    "forward_accept": cfg.get("forward_accept", True)})
+        if path == "/api/dns" and method == "GET":
+            return self.send(200, {"settings": cfg["dns"], "status": dns_status(cfg), "port53": dns_port_users(),
+                                   "bridges": [x for x in host_networks() if not x["iface"].startswith("wg")],
+                                   "dnsmasq": dnsmasq_present(), "resolvers": host_resolvers(), "job": SDN_JOB})
+        if path == "/api/dns" and method == "PUT":
+            with LOCK:
+                new = dict(STATE["cfg"], dns=validate_dns(self.body(), STATE["cfg"]))
+                txn(new, user, "DNS server settings", dry_run=self.dry_run())
+            return self.send(200, {"ok": True, "status": dns_status(STATE["cfg"])})
+        if path == "/api/dns/test" and method == "POST":
+            d = self.body()
+            name = _dns_name(d.get("name"), "name")
+            st = dns_status(cfg)
+            if not st["listen"]:
+                raise ApiError("the DNS server is not running")
+            server = st["listen"][0]["ip"]
+            t0 = time.time()
+            rc, ans = dns_query(server, name)
+            if rc == 0 and not ans:
+                rc, ans = dns_query(server, name, 28)
+            return self.send(200, {"server": server, "result": DNS_RCODES.get(rc, "error %d" % rc), "answers": ans,
+                                   "ms": int((time.time() - t0) * 1000)})
         if path == "/api/bridge-ips" and method == "GET":
             st, persist = bridge_ips_status(cfg)
             return self.send(200, {"entries": cfg["bridge_ips"], "status": st, "persist": persist,
@@ -7795,6 +8222,10 @@ def serve(cfg):
         err = apply_dhcp(cfg, None, "system", "startup")  # running, unchanged instances are left alone
         if err:
             log(err, "error")
+    if cfg["dns"]["enabled"] or os.path.exists(dns_conf_path()):
+        err = apply_dns(cfg, None, "system", "startup")  # a running, unchanged server is left alone
+        if err:
+            log(err, "error")
     if cfg["firewall"]["enabled"] and cfg["firewall"]["backend"] == "custom":
         err = apply_fw(cfg)
         if err:
@@ -8013,7 +8444,6 @@ I18N = {
     "DNS for clients": ["DNS для клиентов", "Mijozlar uchun DNS"],
     "DNS plugin": ["DNS-плагин", "DNS plagin"],
     "DNS provider": ["DNS-провайдер", "DNS provayder"],
-    "DNS server": ["DNS-сервер", "DNS server"],
     "DNS server IP": ["IP DNS-сервера", "DNS server IP manzili"],
     "DNS server for DHCP clients": ["DNS-сервер для DHCP-клиентов", "DHCP mijozlari uchun DNS server"],
     "DNS server for DHCP clients must be an IP address": ["DNS-сервер для DHCP-клиентов должен быть IP-адресом", "DHCP mijozlari uchun DNS server IP manzil boʻlishi kerak"],
@@ -9280,6 +9710,69 @@ I18N = {
     "update nginx (no configuration workaround)": ["обновите nginx (обойти настройками нельзя)", "nginx ni yangilang (sozlamalar bilan chetlab oʻtib boʻlmaydi)"],
     "update nginx, or turn TLS session tickets off in Settings > Domains (nginx)": ["обновите nginx или выключите TLS session tickets в Настройки > Домены (nginx)", "nginx ni yangilang yoki Sozlamalar > Domenlar (nginx) da TLS session tickets ni oʻchiring"],
     "update nginx (affects domains with an HTTPS upstream)": ["обновите nginx (затрагивает домены с HTTPS-бэкендом)", "nginx ni yangilang (HTTPS upstream boʻlgan domenlarga taʼsir qiladi)"],
+    # DNS server
+    "DNS server": ["DNS-сервер", "DNS server"],
+    "A caching DNS server for guests (pvegw-dns), on the addresses of the bridges you choose. It also answers local names: the records below and the hostnames of native DHCP reservations.": ["Кэширующий DNS-сервер для гостей (pvegw-dns) на адресах выбранных мостов. Он также отвечает на локальные имена: записи ниже и имена хостов из резерваций собственного DHCP.", "Mehmonlar uchun keshlovchi DNS server (pvegw-dns), tanlangan koʻpriklar manzillarida. U mahalliy nomlarga ham javob beradi: quyidagi yozuvlar va oʻz DHCP serveri rezervlaridagi xost nomlari."],
+    "Run the DNS server": ["Запустить DNS-сервер", "DNS serverni ishga tushirish"],
+    "Listen on": ["Слушать на", "Tinglash joyi"],
+    "Upstream DNS servers": ["Вышестоящие DNS-серверы", "Yuqori DNS serverlar"],
+    "Cache size (entries)": ["Размер кэша (записей)", "Kesh hajmi (yozuvlar)"],
+    "Local domain": ["Локальный домен", "Mahalliy domen"],
+    "Answer the hostnames of native DHCP reservations": ["Отвечать на имена хостов из резерваций собственного DHCP", "Oʻz DHCP serveri rezervlaridagi xost nomlariga javob berish"],
+    "Conditional forwarding (one per line: domain = server, server)": ["Условная переадресация (по одной в строке: домен = сервер, сервер)", "Shartli yoʻnaltirish (har qatorda bittadan: domen = server, server)"],
+    "Local records (one per line: name address)": ["Локальные записи (по одной в строке: имя адрес)", "Mahalliy yozuvlar (har qatorda bittadan: nom manzil)"],
+    "Redirect guests' DNS to this server on": ["Перенаправлять DNS гостей на этот сервер на", "Mehmonlarning DNS soʻrovlarini shu serverga yoʻnaltirish:"],
+    "Guests on these bridges that ask another DNS server (8.8.8.8, the provider's) get the answer from this one instead.": ["Гости на этих мостах, которые обращаются к другому DNS-серверу (8.8.8.8, серверу провайдера), получат ответ от этого.", "Bu koʻpriklardagi boshqa DNS serverga (8.8.8.8, provayderniki) murojaat qilgan mehmonlar javobni shu serverdan oladi."],
+    "Log every query (for troubleshooting, in Debug)": ["Записывать каждый запрос в журнал (для диагностики, в Отладке)", "Har bir soʻrovni jurnalga yozish (nosozliklarni aniqlash uchun, Debug’da)"],
+    "Allow on the WAN interface (only behind a firewall: an open resolver is abused for attacks)": ["Разрешить на WAN-интерфейсе (только за файрволом: открытый резолвер используют для атак)", "WAN interfeysida ruxsat berish (faqat fayrvol ortida: ochiq resolver hujumlar uchun ishlatiladi)"],
+    "name to look up, e.g. web.lan": ["имя для проверки, например web.lan", "tekshiriladigan nom, masalan web.lan"],
+    "Look up": ["Проверить", "Tekshirish"],
+    "use this host's DNS server": ["использовать DNS-сервер этого хоста", "shu xostning DNS serverini ishlatish"],
+    "no bridge with an IPv4 address": ["нет мостов с IPv4-адресом", "IPv4 manzilli koʻprik yoʻq"],
+    "The DNS server is not running": ["DNS-сервер не работает", "DNS server ishlamayapti"],
+    "The DNS server can not start while it does - stop it first.": ["Пока это так, DNS-сервер не запустится - сначала остановите его.", "Shunday ekan, DNS server ishga tushmaydi - avval uni toʻxtating."],
+    "{0} listens on port 53 on all addresses": ["{0} слушает порт 53 на всех адресах", "{0} barcha manzillarda 53-portni tinglaydi"],
+    "Apply the DNS server settings?": ["Применить настройки DNS-сервера?", "DNS server sozlamalarini qoʻllaysizmi?"],
+    "Turn the DNS server off?": ["Выключить DNS-сервер?", "DNS serverni oʻchirasizmi?"],
+    "DNS server settings": ["настройки DNS-сервера", "DNS server sozlamalari"],
+    "DNS server settings must be an object": ["настройки DNS-сервера должны быть объектом", "DNS server sozlamalari obyekt boʻlishi kerak"],
+    "invalid interface name {0}": ["неверное имя интерфейса {0}", "notoʻgʻri interfeys nomi {0}"],
+    "DNS redirect on {0} needs the DNS server to listen on {1} too": ["для перенаправления DNS на {0} DNS-сервер должен слушать и на {1}", "{0} da DNS yoʻnaltirish uchun DNS server {1} da ham tinglashi kerak"],
+    "cache size must be a number": ["размер кэша должен быть числом", "kesh hajmi raqam boʻlishi kerak"],
+    "cache size must be 0-10000 entries": ["размер кэша должен быть 0-10000 записей", "kesh hajmi 0-10000 yozuv boʻlishi kerak"],
+    "a conditional forward must be an object": ["условная переадресация должна быть объектом", "shartli yoʻnaltirish obyekt boʻlishi kerak"],
+    "conditional forward {0}: give at least one server": ["условная переадресация {0}: укажите хотя бы один сервер", "{0} shartli yoʻnaltirishi: kamida bitta server kiriting"],
+    "conditional forward {0} is listed twice": ["условная переадресация {0} указана дважды", "{0} shartli yoʻnaltirishi ikki marta koʻrsatilgan"],
+    "a host record must be an object": ["запись хоста должна быть объектом", "xost yozuvi obyekt boʻlishi kerak"],
+    "host record {0}: {1} is not an IP address": ["запись хоста {0}: {1} - не IP-адрес", "{0} xost yozuvi: {1} IP manzil emas"],
+    "choose at least one bridge the DNS server listens on": ["выберите хотя бы один мост, на котором слушает DNS-сервер", "DNS server tinglaydigan kamida bitta koʻprikni tanlang"],
+    "bridge {0} has no IPv4 address to listen on": ["у моста {0} нет IPv4-адреса, на котором можно слушать", "{0} koʻprigida tinglash uchun IPv4 manzil yoʻq"],
+    "{0} is the WAN interface - a DNS server there answers the internet (open resolver, used for attacks); tick \"Allow on the WAN interface\" only if a firewall limits it": ["{0} - WAN-интерфейс: DNS-сервер там отвечает всему интернету (открытый резолвер, его используют для атак); отметьте «Разрешить на WAN-интерфейсе», только если доступ ограничен файрволом", "{0} - WAN interfeysi: u yerdagi DNS server butun internetga javob beradi (ochiq resolver, hujumlar uchun ishlatiladi); faqat fayrvol cheklasa «WAN interfeysida ruxsat berish»ni belgilang"],
+    "{0} is this DNS server itself - it would ask itself in a loop": ["{0} - это сам DNS-сервер: он будет спрашивать сам себя по кругу", "{0} - bu DNS serverning oʻzi: u oʻziga aylana boʻylab murojaat qiladi"],
+    "{0}: {1} is not an IP address (optionally with #port, e.g. 10.0.0.53#5353)": ["{0}: {1} - не IP-адрес (можно с #портом, например 10.0.0.53#5353)", "{0}: {1} IP manzil emas (#port bilan boʻlishi mumkin, masalan 10.0.0.53#5353)"],
+    "{0}: invalid port in {1}": ["{0}: неверный порт в {1}", "{0}: {1} da notoʻgʻri port"],
+    "{0}: {1} is not a valid DNS name": ["{0}: {1} - неверное DNS-имя", "{0}: {1} notoʻgʻri DNS nomi"],
+    "upstream": ["вышестоящий сервер", "yuqori server"],
+    "local domain": ["локальный домен", "mahalliy domen"],
+    "conditional forward": ["условная переадресация", "shartli yoʻnaltirish"],
+    "conditional forward {0}": ["условная переадресация {0}", "{0} shartli yoʻnaltirishi"],
+    "host record": ["запись хоста", "xost yozuvi"],
+    "the DNS server is not running": ["DNS-сервер не работает", "DNS server ishlamayapti"],
+    "no answer from {0}: {1}": ["нет ответа от {0}: {1}", "{0} dan javob yoʻq: {1}"],
+    "invalid answer from {0}": ["неверный ответ от {0}", "{0} dan notoʻgʻri javob"],
+    "server failure": ["сбой сервера", "server xatosi"],
+    "no such name": ["нет такого имени", "bunday nom yoʻq"],
+    "error {0}": ["ошибка {0}", "xato {0}"],
+    "{0} listens on port 53 on all addresses - stop it, or make it listen on specific addresses (for systemd-resolved its stub on 127.0.0.53 is fine)": ["{0} слушает порт 53 на всех адресах - остановите его или настройте на конкретные адреса (для systemd-resolved его заглушка на 127.0.0.53 не мешает)", "{0} barcha manzillarda 53-portni tinglaydi - uni toʻxtating yoki aniq manzillarda tinglashga sozlang (systemd-resolved’ning 127.0.0.53 dagi stub’i xalaqit bermaydi)"],
+    "{0} already answers DNS on {1} - stop it first": ["{0} уже отвечает на DNS на {1} - сначала остановите его", "{0} allaqachon {1} da DNS’ga javob bermoqda - avval uni toʻxtating"],
+    "the DNS server did not start ({0})": ["DNS-сервер не запустился ({0})", "DNS server ishga tushmadi ({0})"],
+    "the DNS server did not start ({0}): {1}": ["DNS-сервер не запустился ({0}): {1}", "DNS server ishga tushmadi ({0}): {1}"],
+    "the instance is {0} - see Debug > DNS server; journal: {1}": ["экземпляр в состоянии {0} - см. Отладка > DNS-сервер; журнал: {1}", "nusxa holati: {0} - Debug > DNS server ga qarang; jurnal: {1}"],
+    "none of {0} has an IPv4 address - guests can't reach it": ["ни у одного из {0} нет IPv4-адреса - гости не могут до него достучаться", "{0} ning hech birida IPv4 manzil yoʻq - mehmonlar unga ulana olmaydi"],
+    "answers on {0}; proxmox.com -> {1}": ["отвечает на {0}; proxmox.com -> {1}", "{0} da javob beradi; proxmox.com -> {1}"],
+    "answers on {0}, but proxmox.com gives: {1} - check the upstream servers": ["отвечает на {0}, но для proxmox.com: {1} - проверьте вышестоящие серверы", "{0} da javob beradi, lekin proxmox.com uchun: {1} - yuqori serverlarni tekshiring"],
+    "running, but {0} - check the firewall and the listen addresses": ["работает, но {0} - проверьте файрвол и адреса, на которых он слушает", "ishlayapti, lekin {0} - fayrvol va tinglash manzillarini tekshiring"],
+    "DNS server: port 53": ["DNS-сервер: порт 53", "DNS server: 53-port"],
     # Extra bridge addresses
     "Bridge addresses": ["Адреса мостов", "Koʻprik manzillari"],
     "+ Address": ["+ Адрес", "+ Manzil"],
@@ -9868,6 +10361,33 @@ INDEX_HTML = r"""<!doctype html>
     <p id="dhcpErr" class="err"></p>
     <ul id="dhcpChecks" class="checks card" hidden></ul>
     <div id="dhcpNets"></div>
+    <div class="sub-head"><h2>DNS server</h2><span id="dnsState"></span><span class="spacer"></span></div>
+    <p class="muted small">A caching DNS server for guests (pvegw-dns), on the addresses of the bridges you choose. It also answers
+      local names: the records below and the hostnames of native DHCP reservations.</p>
+    <div class="card form-card dns-card">
+      <ul id="dnsChecks" class="checks" hidden></ul>
+      <label class="check"><input type="checkbox" id="dnsEnabled"> Run the DNS server</label>
+      <div class="dns-field"><span>Listen on</span><div id="dnsBridges" class="check-list"></div></div>
+      <div class="grid">
+        <label>Upstream DNS servers<input id="dnsUpstream" spellcheck="false"></label>
+        <label>Cache size (entries)<input id="dnsCache" type="number" min="0" max="10000"></label>
+        <label>Local domain<input id="dnsDomain" placeholder="optional, e.g. lan" spellcheck="false"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="dnsDhcpNames"> Answer the hostnames of native DHCP reservations</label>
+      <div class="grid">
+        <label>Conditional forwarding (one per line: domain = server, server)<textarea id="dnsForwards" rows="3" spellcheck="false" placeholder="corp.example = 10.0.0.53&#10;10.in-addr.arpa = 10.0.0.53"></textarea></label>
+        <label>Local records (one per line: name address)<textarea id="dnsHosts" rows="3" spellcheck="false" placeholder="nas.lan 10.10.10.5"></textarea></label>
+      </div>
+      <div class="dns-field"><span>Redirect guests' DNS to this server on</span><div id="dnsRedirect" class="check-list"></div></div>
+      <p class="hint">Guests on these bridges that ask another DNS server (8.8.8.8, the provider's) get the answer from this one instead.</p>
+      <label class="check"><input type="checkbox" id="dnsLog"> Log every query (for troubleshooting, in Debug)</label>
+      <label class="check" id="dnsWanRow" hidden><input type="checkbox" id="dnsAllowWan"> Allow on the WAN interface (only behind a firewall: an open resolver is abused for attacks)</label>
+      <p id="dnsErr" class="err"></p>
+      <div class="actions"><span id="dnsDirty" class="muted small"></span><span class="spacer"></span>
+        <button type="button" class="ghost" id="dnsInstall" hidden>Install dnsmasq</button><button type="button" id="dnsSave">Apply</button></div>
+      <div class="dns-test"><input id="dnsTestName" placeholder="name to look up, e.g. web.lan" spellcheck="false">
+        <button type="button" class="ghost" id="dnsTest">Look up</button><span id="dnsTestOut" class="small no-tr"></span></div>
+    </div>
     <div class="sub-head"><h2>Network: DHCP, IPAM &amp; DNS</h2><span id="sdnState"></span><span class="spacer"></span>
       <button type="button" id="sdnInstall" hidden>Install dnsmasq</button>
       <button type="button" id="sdnNewZone" class="ghost" hidden>+ Zone</button></div>
@@ -10113,7 +10633,8 @@ INDEX_HTML = r"""<!doctype html>
       <label>Range start<input name="start" placeholder="10.10.10.100" spellcheck="false"></label>
       <label>Range end<input name="end" placeholder="10.10.10.200" spellcheck="false"></label>
       <label>Gateway for clients<input name="gateway" placeholder="the bridge's address" spellcheck="false"></label>
-      <label>DNS servers for clients<input name="dns" spellcheck="false"></label>
+      <label>DNS servers for clients<input name="dns" spellcheck="false">
+        <button type="button" class="link" id="dhcpDnsSelf" hidden>use this host's DNS server</button></label>
       <label>Lease time<input name="lease_time" placeholder="12h" spellcheck="false"></label>
       <label>Domain<input name="domain" placeholder="optional, e.g. lan" spellcheck="false"></label>
       <label class="wide">Excluded addresses (one address or range a-b per line)<textarea name="exclusions" rows="2" spellcheck="false" placeholder="10.10.10.150-10.10.10.159"></textarea></label>
@@ -10439,6 +10960,9 @@ button.net:hover{border-color:var(--muted)}button.net.wan{border-color:var(--acc
 form > .hint{margin:12px 0 0}
 #wcFields:empty{display:none}
 .names a{color:var(--fg);text-decoration:none;font-weight:500}.names a:hover{text-decoration:underline}
+.dns-card .dns-field{margin:8px 0}.dns-card .dns-field>span{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
+.check-list{display:flex;flex-wrap:wrap;gap:4px 16px}.dns-test{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.dns-test input{width:260px}#dhcpDnsSelf{display:block;margin-top:2px;font-size:12px}
 .dhcp-card{padding:12px 14px;margin-bottom:12px}.export-sel{width:auto}.imp-count{margin-left:10px}.imp-count b{margin-left:4px}.imp-table{max-height:320px;overflow:auto}
 dialog.wide-dlg{width:min(980px,96vw)}.dhcp-card .dhcp-head{margin:0 0 6px}.dhcp-card .dhcp-tools{margin:6px 0}.dhcp-card .meta{color:var(--muted);font-size:12px;margin:0}.dhcp-card .sub-head{flex-wrap:wrap;gap:8px}.dhcp-card pre{max-height:120px;overflow:auto}
 .names .alias{display:block;color:var(--muted);font-size:12px}.warn-text{color:var(--warn)}
@@ -11481,6 +12005,81 @@ $('#wgInstall').onclick = async () => { if (!await ask('Install WireGuard?', 'Ru
 // ---- Network: Proxmox SDN (zones, VNets, subnets with DHCP, IPAM, DNS)
 let SDN = null, sdnZEdit = null, sdnSEdit = null, sdnSVnet = null, sdnErr = '';
 const sdnState = s => s ? el('span', {class: 'chip warn', textContent: s, title: 'not applied yet - click Apply SDN changes'}) : null;
+// ---- DNS server (Network tab)
+let DNS = null, dnsDirty = false;
+async function loadDns() {
+  try { DNS = await api('GET', '/api/dns'); renderDns(); } catch (e) { $('#dnsErr').textContent = e.message; }
+}
+function dnsBridgeBoxes(box, checked, onlyIn) {
+  const brs = [...new Set(DNS.bridges.map(b => b.iface))].filter(b => !onlyIn || onlyIn.includes(b));
+  box.replaceChildren(...brs.map(b => el('label', {class: 'check'}, el('input', {type: 'checkbox', value: b, checked: checked.includes(b),
+    onchange: () => { dnsDirty = true; dnsMark(); if (box.id === 'dnsBridges') dnsRedirectBoxes(false); }}),
+    el('span', {class: 'no-tr', textContent: b + ' (' + DNS.bridges.filter(x => x.iface === b).map(x => x.ip).join(', ') + ')' + (DNS.bridges.some(x => x.iface === b && x.wan) ? ' · WAN' : '')}))));
+  if (!brs.length) box.replaceChildren(el('span', {class: 'muted small', textContent: 'no bridge with an IPv4 address'}));
+}
+const dnsChecked = id => [...document.querySelectorAll('#' + id + ' input:checked')].map(i => i.value);
+function dnsRedirectBoxes(fromSettings) {
+  const cur = fromSettings ? DNS.settings.redirect : dnsChecked('dnsRedirect');
+  dnsBridgeBoxes($('#dnsRedirect'), cur.filter(b => dnsChecked('dnsBridges').includes(b)), dnsChecked('dnsBridges'));
+  $('#dnsWanRow').hidden = !dnsChecked('dnsBridges').some(b => DNS.bridges.some(x => x.iface === b && x.wan));
+}
+function dnsMark() { $('#dnsDirty').textContent = dnsDirty ? 'unsaved changes' : ''; }
+function renderDns() {
+  const d = DNS.settings, st = DNS.status;
+  const chip = {active: ['ok', 'running'], off: ['', 'off'], failed: ['bad', 'failed'], inactive: ['bad', 'stopped']}[st.state] || ['bad', st.state];
+  $('#dnsState').replaceChildren(el('span', {class: 'chip ' + chip[0], textContent: chip[1]}),
+    ...st.listen.map(x => el('span', {class: 'chip mono', textContent: x.ip + ':53'})));
+  const items = [];
+  if (!DNS.dnsmasq) items.push({status: d.enabled ? 'fail' : 'info', name: 'dnsmasq is not installed', detail: (DNS.job || {}).state === 'pending' ? DNS.job.msg : 'Click Install dnsmasq (the default dnsmasq service is turned off).'});
+  for (const u of DNS.port53.filter(u => ['0.0.0.0', '*', '::'].includes(u.addr) && u.proc !== 'dnsmasq'))
+    items.push({status: 'warn', name: u.proc + ' listens on port 53 on all addresses', detail: 'The DNS server can not start while it does - stop it first.'});
+  if (st.journal) items.push({status: 'fail', name: 'The DNS server is not running', detail: st.journal});
+  const seen = new Set(); const uniq = items.filter(i => !seen.has(i.name) && seen.add(i.name));
+  $('#dnsChecks').hidden = !uniq.length; renderChecks($('#dnsChecks'), uniq);
+  $('#dnsInstall').hidden = DNS.dnsmasq;
+  if (dnsDirty) return;  // keep what the admin is typing (the tab refreshes every few seconds)
+  $('#dnsEnabled').checked = d.enabled; $('#dnsUpstream').value = d.upstream.join(', '); $('#dnsUpstream').placeholder = DNS.resolvers.join(', ');
+  $('#dnsCache').value = d.cache_size; $('#dnsDomain').value = d.domain; $('#dnsDhcpNames').checked = d.dhcp_names;
+  $('#dnsForwards').value = d.forwards.map(f => f.domain + ' = ' + f.servers.join(', ')).join('\n');
+  $('#dnsHosts').value = d.hosts.map(h => h.name + ' ' + h.ip).join('\n');
+  $('#dnsLog').checked = d.log_queries; $('#dnsAllowWan').checked = d.allow_wan;
+  dnsBridgeBoxes($('#dnsBridges'), d.bridges); dnsRedirectBoxes(true); dnsMark();
+}
+for (const id of ['dnsEnabled', 'dnsUpstream', 'dnsCache', 'dnsDomain', 'dnsDhcpNames', 'dnsForwards', 'dnsHosts', 'dnsLog', 'dnsAllowWan'])
+  $('#' + id).addEventListener('input', () => { dnsDirty = true; dnsMark(); });
+$('#dnsRedirect').addEventListener('change', () => { dnsDirty = true; dnsMark(); });
+function dnsForm() {
+  const lines = id => $('#' + id).value.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  return {enabled: $('#dnsEnabled').checked, bridges: dnsChecked('dnsBridges'), redirect: dnsChecked('dnsRedirect'),
+    upstream: $('#dnsUpstream').value.split(/[\s,]+/).filter(Boolean), cache_size: +$('#dnsCache').value || 0,
+    domain: $('#dnsDomain').value.trim(), dhcp_names: $('#dnsDhcpNames').checked, log_queries: $('#dnsLog').checked,
+    allow_wan: $('#dnsAllowWan').checked,
+    forwards: lines('dnsForwards').map(l => { const [dom, srv] = l.split('='); return {domain: (dom || '').trim(), servers: (srv || '').split(/[\s,]+/).filter(Boolean)}; }),
+    hosts: lines('dnsHosts').map(l => { const [name, ip] = l.split(/\s+/); return {name, ip}; })};
+}
+$('#dnsSave').onclick = async () => {
+  $('#dnsErr').textContent = ''; const data = dnsForm();
+  let pv;
+  try { pv = await api('PUT', '/api/dns?dry_run=1', data); } catch (e) { $('#dnsErr').textContent = e.message; return; }
+  if (!await ask(data.enabled ? 'Apply the DNS server settings?' : 'Turn the DNS server off?', 'It takes effect now.', 'Apply', !data.enabled, previewBox(pv))) return;
+  try { DNS = Object.assign(DNS, await api('PUT', '/api/dns', data)); dnsDirty = false; flash('Saved'); } catch (e) { $('#dnsErr').textContent = e.message; return; }
+  loadDns();
+};
+$('#dnsInstall').onclick = async () => {
+  if (!await ask('Install dnsmasq?', 'Runs: apt-get install dnsmasq (the default dnsmasq service is turned off; pve-gateway runs one per bridge).', 'Install')) return;
+  try { await api('POST', '/api/sdn/install', {}); } catch (e) { flash(e.message, true); }
+  setTimeout(loadDns, 2500);
+};
+$('#dnsTest').onclick = async () => {
+  const name = $('#dnsTestName').value.trim(); if (!name) return;
+  $('#dnsTestOut').textContent = '…';
+  try { const r = await api('POST', '/api/dns/test', {name});
+    $('#dnsTestOut').textContent = r.server + ': ' + (r.answers.length ? r.answers.join(', ') : r.result) + ' (' + r.ms + ' ms)'; }
+  catch (e) { $('#dnsTestOut').textContent = e.message; }
+};
+$('#dnsTestName').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#dnsTest').click(); } });
+$('#dhcpDnsSelf').onclick = () => { const f = $('#dhcpForm'), ip = DNS && DNS.status.listen.find(x => x.bridge === f.bridge.value); if (ip) f.dns.value = ip.ip; };
+
 // ---- extra bridge addresses (Network tab)
 let BIP = null, bipEditing = null;
 async function loadBip() {
@@ -11727,7 +12326,10 @@ function dhcpSuggest() {  // a /24 gets .100-.200; smaller networks most of thei
   const a = size >= 256 ? net + 100 : net + Math.ceil(size / 2), z = size >= 256 ? net + 200 : net + size - 2;
   f.start.value = n2ip(a); f.end.value = n2ip(z); f.gateway.placeholder = ip;
 }
-function dhcpWan() { const f = $('#dhcpForm'); f.querySelector('.dhcp-wan').hidden = !DHCP.wan.includes(f.bridge.value); }
+function dhcpWan() {
+  const f = $('#dhcpForm'); f.querySelector('.dhcp-wan').hidden = !DHCP.wan.includes(f.bridge.value);
+  $('#dhcpDnsSelf').hidden = !(DNS && DNS.status.listen.some(x => x.bridge === f.bridge.value));
+}
 $('#dhcpForm').bridge.addEventListener('change', () => { dhcpSuggest(); dhcpWan(); });
 $('#dhcpForm').addEventListener('submit', async e => {
   e.preventDefault(); const f = e.target;
@@ -11851,6 +12453,7 @@ $('#natForm').addEventListener('submit', async e => {
 async function loadNetwork() {
   loadNat();
   loadBip();
+  loadDns();
   loadDhcp();
   try { SDN = await api('GET', '/api/sdn'); renderNetwork(); } catch (e) { $('#sdnMsg').textContent = e.message; }
   if (SDN && SDN.job && SDN.job.state === 'pending' && view === 'network') setTimeout(loadNetwork, 1000);  // apply / install running
