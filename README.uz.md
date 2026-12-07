@@ -259,6 +259,7 @@ Xostni ataylab buzish uchun ssenariyni ishga tushiring. Ular Diagnostika boʻlim
 | `wg-strip-fails` | `wg-quick strip` xato bilan tugaydi; tugun oʻzgarishlari koʻr-koʻrona qoʻllanmaydi |
 | `wg-port-busy` | boshqa dastur (openvpn) UDP 51821 ni tinglaydi |
 | `wg-unmanaged` | qoʻlda yaratilgan `wg1`, unga pve-gateway tegmasligi kerak |
+| `wg-lost` | pve-gateway 1.14 yaratgan `wg3` tunneli ishlayapti, lekin roʻyxatda yoʻq (uni VPN yorligʻida qabul qiling) |
 | `wg-down` | systemd faol deb hisoblayotganda WireGuard interfeyslari yoʻqoladi (avtotiklash) |
 | `no-stream-module` | nginx da stream moduli yoʻq, shuning uchun PROXY protocol port qoidalari saqlanmaydi (qoida oynasida Oʻrnatish tugmasi) |
 | `no-dnsmasq` | dnsmasq yoʻq, shuning uchun SDN DHCP ishlay olmaydi (Tarmoq boʻlimida Oʻrnatish tugmasi) |
@@ -305,6 +306,7 @@ Tugunlardagi oʻzgarishlar `wg syncconf` bilan qoʻllanadi, shuning uchun ulanga
   - tugunlarni undan tashqarida qoldiradigan quyi tarmoq oʻzgarishi.
 - **Qoʻllash muvaffaqiyatsiz boʻlsa**, oldingi `/etc/wireguard/<name>.conf` tiklanadi (nusxasi `<name>.conf.prev` da qoladi) va tunnel avvalgi holatiga qaytariladi. Boshqa tunnellar baribir qoʻllanadi. Oʻchirilgan tunnel va tugunlarning kalitlari faqat hammasi muvaffaqiyatli boʻlgandan keyin oʻchiriladi, oʻchirilgan tunnel konfiguratsiyasi esa `<name>.conf.removed` sifatida saqlanadi.
 - **Holat** (har bir tunnel kartasida va Debug da): konfiguratsiya fayli, interfeys va uning maʼmuriy holati, port, marshrutlar, systemd unit, xatosi va orqaga qaytarish natijasi bilan oxirgi qoʻllash, handshake lar (faqat maʼlumot uchun).
+- **Yoʻqolgan tunnellar:** 1.15 va undan eski versiyalar xizmat qayta ishga tushganda ishlayotgan tunnelni roʻyxatdan olib tashlardi, interfeysi esa ishlashda davom etardi. VPN yorligʻi bunday interfeyslarni koʻrsatadi; **Qabul qilish** tunnelni hozir qanday ishlayotgan boʻlsa shunday (qayta ishga tushirmasdan), peerlari, PSK, ofis tarmoqlari va pve-gateway’da saqlangan qurilma kalitlari bilan qaytaradi. pve-gateway’dan tashqarida yaratilgan interfeyslarga tegilmaydi.
 - **Avtotiklash** (ixtiyoriy, standart holatda oʻchirilgan) yoʻqolgan interfeysni qayta ishga tushiradi. Urinishlar orasida 1, 5, 15 va 60 daqiqa kutadi, sutkasiga koʻpi bilan 6 marta urinadi, soʻng ogohlantirish yuboradi. Oflayn tugunlar hech qachon qayta ishga tushirishga sabab boʻlmaydi.
 - **Jurnal.** Jurnalga kim nimani va nima uchun oʻzgartirgani, kalitlarsiz oʻzgarishlar xulosasi, buyruqlarning chiqish kodlari va orqaga qaytarish natijasi yoziladi. Kalitlar batafsil jurnalda ham jurnalga tushmaydi.
 

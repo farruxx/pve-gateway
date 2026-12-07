@@ -52,7 +52,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.22.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.22.1"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -2480,6 +2480,13 @@ def checks():
         if t["enabled"] or t["name"] in WG_STATE:
             for h in wg_health(t):
                 add("WireGuard %s: %s" % (t["name"], h["name"]), h["status"], h["detail"])
+    if cfg["wireguard"]["tunnels"] or os.path.isdir(host_path("/etc/wireguard")):
+        for o in wg_orphans(cfg) if wg_installed() else []:
+            if o["adoptable"]:
+                add("WireGuard %s" % o["name"], "warn", "created by pve-gateway and %s, but missing from its list (version 1.15 "
+                    "or older dropped running tunnels on a restart) - VPN tab > Adopt" % ("running" if o["up"] else "stopped"))
+            else:
+                add("WireGuard %s" % o["name"], "info", "not created by pve-gateway - left alone")
     nat_checks(add, cfg)
     bridge_ips_checks(add, cfg)
     dhcp_checks(add, cfg)
@@ -4075,7 +4082,11 @@ def wg_apply_one(t, old, user, reason):
     if current is not None and current != text:
         wg_write_conf(path + ".prev", current)  # kept for a manual look as well as for the rollback below
     wg_write_conf(path, text)
-    action = "restart" if up and wg_needs_restart(old, t) else "sync" if up else "start"
+    prev = old
+    if prev is None and up and current:  # e.g. an adopted tunnel: already running with this address -> sync, no restart
+        if next((a.strip() for a in wg_parse_conf(current)[0].get("address", "").split(",") if "." in a), "") == t["address"]:
+            prev = t
+    action = "restart" if up and wg_needs_restart(prev, t) else "sync" if up else "start"
     if action == "sync":
         err = wg_sync(name)
         untouched = bool(err) and err.startswith("wg-quick strip")  # syncconf never ran: the tunnel kept running as it was
@@ -4260,6 +4271,120 @@ def wg_install():
                       msg="wireguard-tools installed" if rc == 0 else "apt-get install failed: %s" % out[-300:])
 
     threading.Thread(target=job, daemon=True).start()
+
+
+def wg_parse_conf(text):
+    """A wg-quick config -> ({interface key: value}, [peer dicts]); keys lowercased. A "# name (device|site)" comment
+    right before [Peer] (as pve-gateway writes it) is kept as "_comment"."""
+    iface, peers, cur, comment = {}, [], None, None
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            m = re.match(r"^#\s*(.+?)\s*\((device|site)\)\s*$", s)
+            comment = m.groups() if m else comment
+            continue
+        if s.lower() == "[interface]":
+            cur = iface
+        elif s.lower() == "[peer]":
+            cur = {"_comment": comment}
+            peers.append(cur)
+            comment = None
+        elif cur is not None and "=" in s:
+            k, _, v = s.partition("=")
+            cur[k.strip().lower()] = v.strip()
+    return iface, peers
+
+
+def wg_host_names():
+    """WireGuard interfaces that exist on this host: running ones and /etc/wireguard/*.conf."""
+    names = set()
+    d = host_path("/etc/wireguard")
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if f.endswith(".conf") and WG_NAME_RE.match(f[:-5]):
+            names.add(f[:-5])
+    rc, out = sh(["wg", "show", "interfaces"])
+    if rc == 0:
+        names |= {n for n in out.split() if WG_NAME_RE.match(n)}
+    return names
+
+
+def wg_orphans(cfg):
+    """Tunnels on the host that are not in pve-gateway's config. Version 1.15 and older dropped a running tunnel from
+    the config when the service restarted (its own interface looked like a conflicting network) - the interface kept
+    running, the VPN tab no longer showed it. Those carry pve-gateway's header and can be adopted back."""
+    known = {t["name"] for t in cfg["wireguard"]["tunnels"]}
+    out = []
+    for n in sorted(wg_host_names() - known):
+        owner = wg_conf_owner(n)
+        iface, peers = wg_parse_conf(_read(wg_conf_path(n)))
+        origin = "no-config" if owner is None else owner if owner in ("legacy", "foreign") else "pve-gateway"
+        out.append({"name": n, "up": wg_is_up(n), "origin": origin, "peers": len(peers),
+                    "address": iface.get("address", "").split(",")[0].strip(), "port": iface.get("listenport", ""),
+                    "adoptable": origin in ("pve-gateway", "legacy") and bool(WG_KEY_RE.match(iface.get("privatekey", "")))})
+    return out
+
+
+def wg_adopt(cfg, name):
+    """Rebuild a tunnel entry from its running config (written by pve-gateway). Peer private keys still stored in
+    <config dir>/wireguard are matched by public key, so device configs can be downloaded again.
+    -> (tunnel, {secret file: previous content or None}) - the caller restores the files if saving fails."""
+    o = next((x for x in wg_orphans(cfg) if x["name"] == name), None)
+    if not o:
+        raise ApiError("no WireGuard interface %s outside pve-gateway's list" % name, 404)
+    if not o["adoptable"]:
+        raise ApiError("%s was not created by pve-gateway (or has no private key in its config) - it is left alone" % name)
+    iface, peers = wg_parse_conf(_read(wg_conf_path(name)))
+    tunnels = cfg["wireguard"]["tunnels"]
+    owner = wg_conf_owner(name)
+    used = {t["id"] for t in tunnels} | {p["id"] for t in tunnels for p in t["peers"]}
+    tid = owner if owner not in ("legacy", "foreign", None) and owner not in used else None
+    addr = next((a.strip() for a in iface.get("address", "").split(",") if "." in a), "")
+    t = validate_wg_tunnel({"name": name, "address": addr, "port": iface.get("listenport") or 51820, "nat": True},
+                           tunnels, cfg, tid, checks=False)
+    net = ipaddress.ip_interface(t["address"]).network
+    for x in tunnels:
+        if x["port"] == t["port"]:
+            raise ApiError("port %d is used by tunnel %s" % (t["port"], x["name"]))
+        if ipaddress.ip_interface(x["address"]).network.overlaps(net):
+            raise ApiError("%s overlaps tunnel %s" % (net, x["name"]))
+    before = {}
+
+    def put(fname, value):
+        p = os.path.join(CONF_DIR, "wireguard", fname)
+        if p not in before:
+            before[p] = _read(p)
+        if (before[p] or "").strip() != value.strip():
+            wg_secret(fname, value)
+    put(t["id"] + ".key", iface["privatekey"])
+    t["public_key"] = wg_pubkey(iface["privatekey"])
+    stored = {}  # public key -> id of peer keys left over from the lost tunnel
+    d = os.path.join(CONF_DIR, "wireguard")
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".key") and f[:-4] not in used and f[:-4] != t["id"]:
+            k = wg_secret(f)
+            if WG_KEY_RE.match(k):
+                stored[wg_pubkey(k)] = f[:-4]
+    for i, pe in enumerate(peers):
+        pub = pe.get("publickey", "")
+        if not WG_KEY_RE.match(pub):
+            continue
+        allowed = [a.strip() for a in pe.get("allowedips", "").split(",") if a.strip()]
+        own = next((a for a in allowed if "/" in a and a.endswith("/32") and ipaddress.ip_interface(a).ip in net), None)
+        name_kind = pe.get("_comment") or ("peer %d" % (i + 1), None)
+        kind = name_kind[1] or ("site" if len([a for a in allowed if a != own]) else "device")
+        pid = stored.get(pub)
+        if pid in [p["id"] for p in t["peers"]]:
+            pid = None
+        psk = pe.get("presharedkey", "")
+        data = {"name": re.sub(r"[^A-Za-z0-9 _.:/@+-]", "", name_kind[0])[:40] or "peer %d" % (i + 1), "kind": kind,
+                "address": own or "", "allowed_ips": [a for a in allowed if a != own], "public_key": pub,
+                "endpoint": pe.get("endpoint", ""), "keepalive": pe.get("persistentkeepalive", 0) or 0, "psk": bool(psk)}
+        p = validate_wg_peer(data, t, pid, checks=False)
+        p["public_key"] = pub
+        if psk:
+            put(p["id"] + ".psk", psk)
+        t["peers"].append(p)
+    return t, before
 
 
 def wg_save(new, old, user, what, forget=(), dry_run=False):
@@ -7286,6 +7411,7 @@ class Handler(BaseHTTPRequestHandler):
                 tunnels.append(dict(t, status=wg_status(t), health=wg_health(t),
                                     peers=[dict(p, has_key=bool(wg_secret(p["id"] + ".key"))) for p in t["peers"]]))
             return self.send(200, {"installed": wg_installed(), "job": WG_JOB, "tunnels": tunnels, "defaults": wg_defaults(cfg),
+                                   "unknown": wg_orphans(cfg) if wg_installed() else [],
                                    "auto_recover": bool(cfg["wireguard"].get("auto_recover"))})
         if path == "/api/wireguard/settings" and method == "PUT":
             with LOCK:
@@ -7295,6 +7421,26 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["cfg"] = new
             log("%s turned WireGuard auto-recovery %s" % (user, "on" if new["wireguard"]["auto_recover"] else "off"))
             return self.send(200, {"ok": True})
+        if path == "/api/wireguard/adopt" and method == "POST":
+            name = str(self.body().get("name", "")).strip()
+            with LOCK:
+                cfg = STATE["cfg"]
+                t, before = wg_adopt(cfg, name)
+                new = dict(cfg, wireguard=dict(cfg["wireguard"], tunnels=cfg["wireguard"]["tunnels"] + [t]))
+                try:
+                    wg_save(new, cfg, user, "adopted WireGuard tunnel %s (%d peer(s))" % (name, len(t["peers"])), dry_run=self.dry_run())
+                except (ApiError, DryRun):  # a preview or a failure leaves the key files as they were
+                    for p, data in before.items():
+                        if data is None:
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                        else:
+                            _write_secret_file(p, data.encode())
+                    raise
+            return self.send(200, {"ok": True, "tunnel": t["name"], "peers": len(t["peers"]),
+                                   "keys": sum(1 for p in t["peers"] if wg_secret(p["id"] + ".key"))})
         if path == "/api/wireguard/install" and method == "POST":
             wg_install()
             return self.send(200, {"ok": True})
@@ -9373,7 +9519,6 @@ I18N = {
     "rules active": ["правила активны", "qoidalar faol"],
     "rules must be a list (max 200)": ["rules должен быть списком (не более 200)", "rules roʻyxat boʻlishi kerak (koʻpi bilan 200)"],
     "rules not loaded": ["правила не загружены", "qoidalar yuklanmagan"],
-    "running": ["работает", "ishlayapti"],
     "running as root": ["запущен от root", "root sifatida ishlayapti"],
     "running · {0}": ["работает · {0}", "ishlayapti · {0}"],
     "s unless you keep it.": ["с, если вы их не сохраните.", "s ichida, agar ularni saqlab qolmasangiz."],
@@ -9407,7 +9552,6 @@ I18N = {
     "ssl http2": ["ssl http2", "ssl http2"],
     "still used by {0} - move those network devices to another bridge first": ["всё ещё используется {0} - сначала переместите эти сетевые устройства на другой мост", "hali ham {0} tomonidan ishlatiladi - avval bu tarmoq qurilmalarini boshqa koʻprikka koʻchiring"],
     "still used by {0} - switch those domains to another HTTPS option first": ["всё ещё используется {0} - сначала переключите эти домены на другой вариант HTTPS", "hali ham {0} tomonidan ishlatiladi - avval bu domenlarni boshqa HTTPS variantiga oʻtkazing"],
-    "stopped": ["остановлен", "toʻxtatilgan"],
     "subnet must be like 10.20.30.0/24": ["подсеть должна быть вида 10.20.30.0/24", "quyi tarmoq 10.20.30.0/24 koʻrinishida boʻlishi kerak"],
     "subnet not found": ["подсеть не найдена", "quyi tarmoq topilmadi"],
     "subnet size: /8 to /29": ["размер подсети: от /8 до /29", "quyi tarmoq hajmi: /8 dan /29 gacha"],
@@ -10043,6 +10187,27 @@ I18N = {
     "source {0} overlaps NAT rule '{1}' ({2}) on {3}": ["источник {0} пересекается с правилом NAT '{1}' ({2}) на {3}", "{0} manbasi {3} dagi '{1}' ({2}) NAT qoidasi bilan kesishadi"],
     "source {0} overlaps WireGuard tunnel {1}, which already masquerades its clients": ["источник {0} пересекается с туннелем WireGuard {1}, который уже маскирует своих клиентов", "{0} manbasi WireGuard {1} tunneli bilan kesishadi, u allaqachon oʻz mijozlarini maskalaydi"],
     "before a change": ["перед изменением", "oʻzgarishdan oldin"],
+    # WireGuard: adopt tunnels lost by old versions
+    "WireGuard interfaces not in this list": ["Интерфейсы WireGuard, которых нет в этом списке", "Bu roʻyxatda yoʻq WireGuard interfeyslari"],
+    "Version 1.15 and older lost a running tunnel from its list when the service restarted - the interface kept running. Adopt brings it back without restarting it; peers keep working, and device configs can be downloaded again where their keys are still stored.": ["Версии 1.15 и более ранние теряли работающий туннель из списка при перезапуске службы - сам интерфейс продолжал работать. «Принять» возвращает его без перезапуска: пиры продолжают работать, а конфигурации устройств снова можно скачать, если их ключи сохранились.", "1.15 va undan eski versiyalar xizmat qayta ishga tushganda ishlayotgan tunnelni roʻyxatdan yoʻqotardi - interfeysning oʻzi ishlashda davom etardi. «Qabul qilish» uni qayta ishga tushirmasdan qaytaradi: peerlar ishlashda davom etadi, kalitlari saqlangan qurilmalarning konfiguratsiyasini yana yuklab olish mumkin."],
+    "State": ["Состояние", "Holat"],
+    "Peers": ["Пиры", "Peerlar"],
+    "Origin": ["Происхождение", "Kelib chiqishi"],
+    "Adopt": ["Принять", "Qabul qilish"],
+    "left alone": ["не трогается", "tegilmaydi"],
+    "created by pve-gateway": ["создан pve-gateway", "pve-gateway yaratgan"],
+    "created by an older pve-gateway": ["создан старой версией pve-gateway", "pve-gateway’ning eski versiyasi yaratgan"],
+    "created outside pve-gateway": ["создан не через pve-gateway", "pve-gateway’dan tashqarida yaratilgan"],
+    "no config file": ["нет файла конфигурации", "konfiguratsiya fayli yoʻq"],
+    "Adopt {0}?": ["Принять {0}?", "{0} ni qabul qilasizmi?"],
+    "pve-gateway takes the tunnel back into its list as it runs now (no restart). A safety backup is taken first.": ["pve-gateway возвращает туннель в свой список в том виде, в котором он сейчас работает (без перезапуска). Сначала делается страховочный бэкап.", "pve-gateway tunnelni hozir qanday ishlayotgan boʻlsa, shunday holda roʻyxatiga qaytaradi (qayta ishga tushirmasdan). Avval himoya bekapi olinadi."],
+    "Adopted {0}: {1} peer(s), {2} with stored keys": ["Принят {0}: пиров {1}, с сохранёнными ключами {2}", "{0} qabul qilindi: {1} ta peer, {2} tasining kaliti saqlangan"],
+    "no WireGuard interface {0} outside pve-gateway's list": ["интерфейса WireGuard {0} вне списка pve-gateway нет", "pve-gateway roʻyxatidan tashqarida {0} WireGuard interfeysi yoʻq"],
+    "{0} was not created by pve-gateway (or has no private key in its config) - it is left alone": ["{0} создан не pve-gateway (или в его конфигурации нет приватного ключа) - он не трогается", "{0} ni pve-gateway yaratmagan (yoki uning konfiguratsiyasida maxfiy kalit yoʻq) - unga tegilmaydi"],
+    "created by pve-gateway and {0}, but missing from its list (version 1.15 or older dropped running tunnels on a restart) - VPN tab > Adopt": ["создан pve-gateway, состояние: {0}, но его нет в списке (версии 1.15 и более ранние теряли работающие туннели при перезапуске) - вкладка VPN > Принять", "pve-gateway yaratgan, holati: {0}, lekin roʻyxatda yoʻq (1.15 va undan eski versiyalar qayta ishga tushganda ishlayotgan tunnellarni yoʻqotardi) - VPN yorligʻi > Qabul qilish"],
+    "running": ["работает", "ishlayapti"],
+    "stopped": ["остановлен", "toʻxtatilgan"],
+    "not created by pve-gateway - left alone": ["создан не pve-gateway - не трогается", "pve-gateway yaratmagan - tegilmaydi"],
     # Transactions and confirmation
     "cannot take the safety backup, nothing was changed: {0}": ["не удалось сделать страховочный бэкап, ничего не изменено: {0}", "himoya bekapini yaratib boʻlmadi, hech narsa oʻzgarmadi: {0}"],
     "nothing to confirm - the change was already reverted or kept": ["нечего подтверждать - изменение уже отменено или сохранено", "tasdiqlanadigan narsa yoʻq - oʻzgarish allaqachon bekor qilingan yoki saqlangan"],
@@ -10330,6 +10495,7 @@ INDEX_HTML = r"""<!doctype html>
     <p id="wgMsg" class="muted small"></p>
     <label class="check" id="wgRecoverRow" hidden><input type="checkbox" id="wgAutoRecover"> Bring a tunnel back automatically if its interface disappears</label>
     <p class="hint" id="wgRecoverHint" hidden>Only a missing or stopped interface is restarted - never because peers are offline. Pauses of 1, 5, 15 and 60 minutes between tries, at most 6 tries a day, then an alert.</p>
+    <div id="wgUnknown" class="card wg-unknown" hidden></div>
     <div id="wgTunnels"></div>
     <p class="muted small">Clients reach the tunnel network and the routes you list (e.g. the guest bridges). With NAT on, guests see
       this host's bridge address, so they need no route back to the VPN. The WireGuard port is opened in pve-gateway's firewall automatically.</p>
@@ -10963,6 +11129,7 @@ form > .hint{margin:12px 0 0}
 .dns-card .dns-field{margin:8px 0}.dns-card .dns-field>span{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
 .check-list{display:flex;flex-wrap:wrap;gap:4px 16px}.dns-test{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
 .dns-test input{width:260px}#dhcpDnsSelf{display:block;margin-top:2px;font-size:12px}
+.wg-unknown{padding:12px 14px;margin-bottom:14px;border-color:var(--warn)}.wg-unknown h3{margin:0 0 4px;font-size:15px}
 .dhcp-card{padding:12px 14px;margin-bottom:12px}.export-sel{width:auto}.imp-count{margin-left:10px}.imp-count b{margin-left:4px}.imp-table{max-height:320px;overflow:auto}
 dialog.wide-dlg{width:min(980px,96vw)}.dhcp-card .dhcp-head{margin:0 0 6px}.dhcp-card .dhcp-tools{margin:6px 0}.dhcp-card .meta{color:var(--muted);font-size:12px;margin:0}.dhcp-card .sub-head{flex-wrap:wrap;gap:8px}.dhcp-card pre{max-height:120px;overflow:auto}
 .names .alias{display:block;color:var(--muted);font-size:12px}.warn-text{color:var(--warn)}
@@ -11881,6 +12048,37 @@ $('#scanBtn').onclick = async () => {
 
 // ---- VPN: WireGuard
 let WG = null, wgTEdit = null, wgPEdit = null, wgPTunnel = null, wgCName = 'peer';
+// WireGuard interfaces on the host that are not in the pve-gateway list (lost by version 1.15 or older, or hand-made)
+const WG_ORIGIN = {'pve-gateway': 'created by pve-gateway', legacy: 'created by an older pve-gateway',
+  foreign: 'created outside pve-gateway', 'no-config': 'no config file'};
+function renderWgUnknown() {
+  const list = WG.unknown || [], box = $('#wgUnknown');
+  box.hidden = !list.length;
+  if (!list.length) return;
+  box.replaceChildren(
+    el('h3', {textContent: 'WireGuard interfaces not in this list'}),
+    el('p', {class: 'muted small', textContent: 'Version 1.15 and older lost a running tunnel from its list when the service restarted - the interface kept running. Adopt brings it back without restarting it; peers keep working, and device configs can be downloaded again where their keys are still stored.'}),
+    el('div', {class: 'scroll'}, el('table', {},
+      el('thead', {}, el('tr', {}, ...['Interface', 'State', 'Address', 'Port', 'Peers', 'Origin', ''].map(h => el('th', {textContent: h})))),
+      el('tbody', {}, ...list.map(o => el('tr', {},
+        el('td', {class: 'mono', textContent: o.name}),
+        el('td', {}, el('span', {class: 'chip ' + (o.up ? 'ok' : ''), textContent: o.up ? 'up' : 'down'})),
+        el('td', {class: 'mono', textContent: o.address || '—'}),
+        el('td', {class: 'mono', textContent: o.port || '—'}),
+        el('td', {class: 'num', textContent: o.peers}),
+        el('td', {class: 'small', textContent: WG_ORIGIN[o.origin] || o.origin}),
+        el('td', {class: 'num'}, o.adoptable ? el('button', {class: 'link', textContent: 'Adopt', onclick: () => adoptWg(o)})
+          : el('span', {class: 'muted small', textContent: 'left alone'}))))))));
+}
+async function adoptWg(o) {
+  let pv;
+  try { pv = await api('POST', '/api/wireguard/adopt?dry_run=1', {name: o.name}); } catch (e) { flash(e.message, true); return; }
+  if (!await ask('Adopt ' + o.name + '?', 'pve-gateway takes the tunnel back into its list as it runs now (no restart). A safety backup is taken first.', 'Adopt', false, previewBox(pv))) return;
+  try { const r = await api('POST', '/api/wireguard/adopt', {name: o.name});
+    flash('Adopted ' + r.tunnel + ': ' + r.peers + ' peer(s), ' + r.keys + ' with stored keys'); }
+  catch (e) { flash(e.message, true); }
+  loadVpn();
+}
 async function loadVpn() {
   try { WG = await api('GET', '/api/wireguard'); renderVpn(); } catch (e) { $('#wgMsg').textContent = e.message; }
 }
@@ -11892,6 +12090,7 @@ function renderVpn() {
   $('#wgRecoverRow').hidden = $('#wgRecoverHint').hidden = !WG.tunnels.length; $('#wgAutoRecover').checked = WG.auto_recover;
   $('#wgMsg').textContent = job.state === 'pending' || job.state === 'error' ? job.msg : !WG.installed ? 'WireGuard gives you secure access to this host and its guests from anywhere.' :
     !WG.tunnels.length ? 'No tunnel yet - click + New tunnel (the defaults are fine for most setups).' : '';
+  renderWgUnknown();
   $('#wgTunnels').replaceChildren(...WG.tunnels.map(t => {
     const st = t.status || {peers: {}};
     return el('div', {class: 'card form-card', style: 'margin-bottom:14px;max-width:none'},
