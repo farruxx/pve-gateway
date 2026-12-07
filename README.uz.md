@@ -247,6 +247,7 @@ Xostni ataylab buzish uchun ssenariyni ishga tushiring. Ular Diagnostika boʻlim
 | `ip-conflict` | `vmbr1` da boshqa qurilma `10.10.20.254` ga ARP orqali javob beradi (bu manzilni qoʻshish rad etiladi) |
 | `net-drift` | tarmoqni qayta yuklash pve-gateway koʻpriklarga qoʻshgan manzillarni olib tashlaydi (watchdog ularni qaytaradi) |
 | `no-ifupdown2` | ifupdown2 oʻrniga klassik ifupdown (koʻprik manzillari interfaces.d ga yozilmaydi) |
+| `dns-port-busy` | boshqa DNS server (named) barcha manzillarda 53-portni tinglaydi (DNS server ishga tushmaydi) |
 | `nat-foreign-overlap` | `vmbr0` orqali `10.20.30.0/24` uchun SDN uslubidagi SNAT qoʻshadi (shu tarmoq uchun NAT qoidasi yonida ogohlantirish) |
 | `traffic` | hisoblagichlarga bir toʻda murojaat yuboradi |
 | `nginx-stopped` | nginx ni toʻxtatadi, shuning uchun domen testlari xato beradi |
@@ -341,6 +342,15 @@ Qoida pve-gateway’ning oʻz zanjiriga (`PVEGW_POST`) yoziladi: `-s NET -o IF !
 - **Boshqa DHCP serverlar:** shu tarmoqdagi router VM yoki provayder qurilmasi ham manzil tarqatadi. **Boshqa DHCP serverlarni tekshirish** koʻprikka bitta DHCP soʻrovi yuboradi (faqat bosganingizda) va javob bergan barcha serverlarni koʻrsatadi.
 - **Import / eksport:** **Import…** boshqa DHCP serverdan rezervlarni oʻqiydi: CSV (IP va MAC ustunlari bilan), JSON, XML (Kerio Control konfiguratsiya eksporti ham) yoki dnsmasq (ijara fayli, `dhcp-host=` qatorlari). Oldindan koʻrish har bir qatorni *qoʻshish*, *almashtirish*, *oʻzgarishsiz*, *ziddiyat* yoki *oʻtkazib yuborish* deb belgilaydi va sababini aytadi (notoʻgʻri IP yoki MAC, quyi tarmoqdan tashqarida, shlyuz yoki koʻprik manzili, fayldagi takror, boshqa MAC uchun rezervlangan IP, muddati oʻtgan yozuv, dinamik ijara). Parametrlar: faqat faol yozuvlar, mavjud rezervlarni saqlash, ijaralarni rezervga aylantirish. Faqat tanlangan qatorlar himoya bekapidan keyin import qilinadi; shu faylni qayta import qilish hech narsani oʻzgartirmaydi. XML pve-gateway’ning oʻz kichik parseri bilan oʻqiladi, u DOCTYPE, entity va processing instruction’larni rad etadi, shuning uchun fayl uni hech narsa yuklashga majburlay olmaydi. **Eksport…** rezervlarni (xohlasangiz ijaralar bilan) CSV, JSON yoki `dhcp-host=` qatorlari sifatida yuklab beradi.
 - Xost fayrvoli bu koʻpriklarda DHCP soʻrovlarini oʻtkazadi. Debug har bir nusxaning holati, konfiguratsiyasi, ijaralari va jurnalini koʻrsatadi.
+
+## DNS server
+
+**Tarmoq** yorligʻida mehmonlar uchun keshlovchi DNS serverni ishga tushirish mumkin: yana bitta dnsmasq, `pvegw-dns.service`, u faqat tanlangan koʻpriklar manzillarida (53-port) tinglaydi. U DHCP nusxalaridan alohida (ularda DNS oʻchiq), shuning uchun DNS’ni yoqish yoki oʻchirish DHCP’ga hech qachon taʼsir qilmaydi. Oʻz DHCP serveri oynasidagi *shu xostning DNS serverini ishlatish* uni mijozlarga tarqatadi.
+
+- **Sozlamalar:** yuqori serverlar (standart: xostnikilar), kesh hajmi, mahalliy domen, shartli yoʻnaltirish (`corp.example = 10.0.0.53`, shuningdek `10.in-addr.arpa` kabi teskari zonalar), mahalliy yozuvlar (`nas.lan 10.10.10.5`) va oʻz DHCP serveri rezervlaridagi xost nomlari (`web` va `web.<domen>` sifatida; dnsmasq ularni qayta ishga tushmasdan qayta oʻqiydi).
+- **Yoʻnaltirish:** tanlangan koʻpriklarda boshqa DNS serverga (8.8.8.8, provayderniki) murojaat qilgan mehmonlar javobni shu serverdan oladi (`PVEGW_PRE` dagi `gw:dns` DNAT qoidalari).
+- **Tekshiruvlar:** WAN koʻprigi ruxsat bermasangiz rad etiladi (ochiq resolver hujumlar uchun ishlatiladi); server soʻrovlarni oʻziga yoʻnaltira olmaydi; boshqa hech kim 53-portni barcha manzillarda yoki bizning manzillarda tinglamasligi kerak (systemd-resolved’ning 127.0.0.53 dagi stub’i xalaqit bermaydi). Qoʻllashdan oldin `dnsmasq --test` bajariladi. Xost fayrvoli bu koʻpriklarda DNS’ni oʻtkazadi.
+- **Tekshirish:** yorliqda istalgan nomni tekshirish mumkin. Debug holat tekshiruvi sifatida haqiqiy soʻrov yuboradi va konfiguratsiya, nomlar hamda jurnalni koʻrsatadi; *Har bir soʻrovni jurnalga yozish* nosozliklarni aniqlashda yordam beradi.
 
 ## Tarmoq: DHCP, IPAM va DNS (Proxmox SDN)
 
@@ -466,7 +476,7 @@ Nusxalar xostda `/etc/pve-gateway/backups` da saqlanadi (papka 0700, fayllar 060
 
 Boshqa joyda saqlash uchun nusxani yuklab oling. pve-gateway ni yangi xostga koʻchirish ham shunday: u yerga oʻrnating, faylni yuklang va tiklang.
 
-**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, koʻprik manzillari, oʻz DHCP serveri, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
+**Tiklash** nusxa tarkibini koʻrsatadi va qismlarni tanlash imkonini beradi: port qoidalari, chiquvchi NAT, koʻprik manzillari, oʻz DHCP serveri, DNS server, domenlar va wildcard sertifikatlar, tekshiruvlar va ogohlantirishlar, fayrvol, fail2ban, VPN, veb interfeysga kirish, yangilanish sozlamalari. Qolgan hammasi oʻzgarmaydi.
 - **Hech qachon tiklanmaydi:** xostga bogʻliq sozlamalar (port, interfeysning TLS sertifikati, fayl yoʻllari).
 - **Fayrvol:** tiklangan va yoqilgan fayrvolni, har qanday fayrvol oʻzgarishi kabi, 60 s ichida tasdiqlash kerak.
 - **Kirishdan mahrum boʻlishdan himoya:** kirishni yopib qoʻyadigan veb interfeys sozlamalari rad etiladi.

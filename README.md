@@ -247,6 +247,7 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `ip-conflict` | another device answers ARP for `10.10.20.254` on `vmbr1` (adding that address is refused) |
 | `net-drift` | a network reload drops the bridge addresses pve-gateway added (the watchdog adds them back) |
 | `no-ifupdown2` | classic ifupdown instead of ifupdown2 (bridge addresses are not written to interfaces.d) |
+| `dns-port-busy` | another DNS server (named) listens on port 53 on all addresses (the DNS server refuses to start) |
 | `nat-foreign-overlap` | adds an SDN-style SNAT for `10.20.30.0/24` out of `vmbr0` (warning next to a NAT rule for that network) |
 | `traffic` | sends a burst of hits to the counters |
 | `nginx-stopped` | stops nginx, so domain tests fail |
@@ -341,6 +342,15 @@ The **Network** tab can run DHCP for guests on an ordinary Linux bridge (`vmbr1`
 - **Other DHCP servers:** a router VM or the provider's box on the same network would hand out addresses too. **Check for other DHCP servers** sends one DHCP request on the bridge (only when you click it) and lists every server that answers.
 - **Import / export:** **Import…** reads reservations from another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config export) or dnsmasq (lease file, `dhcp-host=` lines). The preview marks every row *add*, *update*, *unchanged*, *conflict* or *skip* and says why (bad IP or MAC, outside the subnet, the gateway or bridge address, a duplicate in the file, an IP reserved for another MAC, an expired entry, a dynamic lease). Options: only active entries, keep existing reservations, turn leases into reservations. Only the rows you select are imported, after a safety backup; importing the same file again changes nothing. XML is read by pve-gateway's own small parser, which refuses DOCTYPE, entities and processing instructions, so a file can't make it load anything. **Export…** downloads the reservations (optionally with leases) as CSV, JSON or `dhcp-host=` lines.
 - The host firewall lets DHCP requests in on these bridges. Debug shows each instance's health, config, leases and journal.
+
+## DNS server
+
+The **Network** tab can run a caching DNS server for guests: one more dnsmasq, `pvegw-dns.service`, listening only on the addresses of the bridges you choose (port 53). It is separate from the DHCP instances, which keep DNS off, so turning DNS on or off never touches DHCP. In the native DHCP dialog, *use this host's DNS server* hands it out to clients.
+
+- **Settings:** upstream servers (default: the host's own), cache size, a local domain, conditional forwarding (`corp.example = 10.0.0.53`, also reverse zones such as `10.in-addr.arpa`), local records (`nas.lan 10.10.10.5`) and the hostnames of native DHCP reservations (as `web` and `web.<domain>`; dnsmasq reloads them without a restart).
+- **Redirect:** per bridge, guests that ask another DNS server (8.8.8.8, the provider's) get the answer from this one (`gw:dns` DNAT rules in `PVEGW_PRE`).
+- **Checks:** the WAN bridge is refused unless you allow it (an open resolver is abused for attacks); a server can't forward to itself; nothing else may listen on port 53 on all addresses or on ours (systemd-resolved's stub on 127.0.0.53 is fine). `dnsmasq --test` runs before anything is applied. The host firewall lets DNS in on these bridges.
+- **Test:** look up any name on the tab. Debug runs a real query as a health check and shows the config, the names and the journal; *Log every query* helps with troubleshooting.
 
 ## Network: DHCP, IPAM and DNS (Proxmox SDN)
 
@@ -467,7 +477,7 @@ Copies are kept on the host in `/etc/pve-gateway/backups` (folder 0700, files 06
 
 Download a copy to keep it somewhere else. That's also how you move pve-gateway to a new host: install it there, upload the file, restore.
 
-**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, bridge addresses, native DHCP, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
+**Restore** shows what the backup contains and lets you pick parts: port rules, outbound NAT, bridge addresses, native DHCP, DNS server, domains and wildcards, checks and alerts, firewall, fail2ban, VPN, web UI access, update settings. Everything else stays as it is.
 - **Never restored:** host-specific settings (listen port, the UI's TLS certificate, file paths).
 - **Firewall:** a restored, enabled firewall must be confirmed within 60 s, like any firewall change.
 - **Lock-out guard:** web UI access settings that would lock you out are refused.

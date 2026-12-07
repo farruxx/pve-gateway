@@ -122,6 +122,8 @@ if [ "$ACTION" = uninstall ]; then
         rm -f /etc/network/interfaces.d/pve-gateway
         echo "removed /etc/network/interfaces.d/pve-gateway (extra bridge addresses stay until the next reboot / ifreload)"
     fi
+    systemctl disable --now pvegw-dns 2>/dev/null || true   # DNS server for guests
+    rm -f /etc/systemd/system/pvegw-dns.service
     rm -f /etc/systemd/system/pvegw-dhcp@.service /etc/systemd/system/multi-user.target.wants/pvegw-dhcp@*.service
     systemctl daemon-reload
     echo "uninstalled (config left in /etc/pve-gateway)"
