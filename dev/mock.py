@@ -704,6 +704,8 @@ server {
                 chains[m.group(1)].append(m.group(2))
         if table is not None:
             return 1, "iptables-restore: COMMIT expected at line %d" % (n + 1), False
+        if "--test" in a or "-t" in a:  # parse only
+            return 0, "", False
         st.clear()
         st.update(new)
         return 0, "", True

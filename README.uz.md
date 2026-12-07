@@ -361,6 +361,21 @@ UI root sifatida ishlaydi, xostning fayrvoli va nginx ni oʻzgartira oladi hamda
 - **Ochiqlik tekshiruvi:** Diagnostika boʻlimi barcha interfeyslarda tinglayotgan xavfli xizmatlar (rpcbind, maʼlumotlar bazalari, Redis, Docker API, VNC, …) va obunasiz yoqilgan enterprise repozitoriylari haqida ogohlantiradi.
 - **Xost nomi tekshiruvi:** UI faqat IP manzillarga, shu xostning oʻz nomlariga va siz qoʻshgan xost nomlariga (Sozlamalar yoki `pve-gateway ui-host pve.example.com`) javob beradi. Bu DNS-rebinding hujumlarini toʻsadi.
 
+## Oʻzgarishlar qanday qoʻllanadi
+
+Har bir oʻzgarish bir xil bosqichlardan oʻtadi, shuning uchun muvaffaqiyatsiz oʻzgarish xostni avvalgidek qoldiradi:
+1. **Tekshiruv:** kiritilgan maʼlumotlar tekshiriladi (kesishuvlar, band portlar, bloklanib qolishdan himoya).
+2. **Himoya bekapi:** fayrvol va VPN oʻzgarishlaridan hamda tiklashdan oldin joriy konfiguratsiya Sozlamalar → Bekaplar boʻlimiga nusxalanadi (`pre-change`: oxirgi 20 ta, `pre-restore`: oxirgi 10 ta).
+3. **Test:** yaratilgan iptables qoidalari qoʻllashdan oldin `iptables-restore --test` bilan tekshiriladi. nginx fayli yozilganda `nginx -t` bilan tekshiriladi.
+4. **Qoʻllash:** faqat oʻzgarish taʼsir qiladigan qismlar (iptables, nginx, WireGuard, fayrvol, fail2ban).
+5. **Natijani tekshirish**, soʻng `config.json` **saqlanadi** (atomar yoziladi).
+
+Agar bosqich muvaffaqiyatsiz boʻlsa, allaqachon qoʻllangan qismlar oldingi konfiguratsiyaga qaytariladi va xato nima ishlamaganini aytadi. Agar qaytarish ham muvaffaqiyatsiz boʻlsa, xato buni ham aytadi, tafsilotlar Debug jurnalida.
+
+**Qoldirish yoki bekor qilish:** fayrvol oʻzgarishlari 60 soniya vaqtinchalik boʻladi. Har bir yorliqdagi banner **Saqlab qolish** va **Hozir orqaga qaytarish** tugmalari bilan teskari sanoqni koʻrsatadi. Taymer serverda ishlaydi, shuning uchun brauzer yopilsa yoki aloqa uzilsa ham oldingi holat qaytadi. Oʻzgarish qoldirilmaguncha `config.json` oldingi qiymatni saqlaydi, shuning uchun qayta ishga tushirish ham uni qaytaradi.
+
+**Oldindan koʻrish:** fayrvolning «Qoʻllash» oynasi nima oʻzgarishini koʻrsatadi. API’da oʻzgarishga `?dry_run=1` qoʻshing (`/api/rules`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`): farqlar (maxfiy maʼlumotlar yashirilgan), qoʻllanadigan qismlar, test natijalari va yaratilgan fayllar qaytariladi. Hech narsa oʻzgarmaydi.
+
 ## Konfiguratsiya: `/etc/pve-gateway/config.json`
 
 Qoidalar ham shu yerda saqlanadi. Qoʻlda tahrirlagandan soʻng xizmatni qayta ishga tushiring.
@@ -406,6 +421,7 @@ Nusxalar xostda `/etc/pve-gateway/backups` da saqlanadi (papka 0700, fayllar 060
 - qoʻlda yaratilgan nusxalar;
 - **har kuni avtomatik nusxa** (oxirgi 7 tasi);
 - **har bir tiklashdan oldin olinadigan himoya nusxasi**, shuning uchun tiklashni har doim bekor qilish mumkin.
+- **har bir fayrvol va VPN oʻzgarishidan oldin olinadigan himoya nusxasi** (oxirgi 20 ta).
 
 Boshqa joyda saqlash uchun nusxani yuklab oling. pve-gateway ni yangi xostga koʻchirish ham shunday: u yerga oʻrnating, faylni yuklang va tiklang.
 

@@ -46,7 +46,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.16.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.17.0"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -226,12 +226,8 @@ def normalize_config(raw):
 
 
 def save_config(cfg):
-    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
-    tmp = conf_file() + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, conf_file())
+    """Atomic, 0600. Parts waiting for confirmation (PENDING) are saved with their previous, confirmed value."""
+    atomic_write(conf_file(), json.dumps(persisted(cfg), indent=2), 0o600, 0o700)
 
 
 LOGS = deque(maxlen=500)  # recent log lines, shown in the Debug tab
@@ -1420,10 +1416,7 @@ def _write_file(path, text):
         if os.path.exists(path):
             os.remove(path)
         return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w") as f:
-        f.write(text)
-    os.replace(path + ".tmp", path)
+    atomic_write(path, text, 0o644)
 
 
 def apply_nginx(cfg=None):
@@ -2315,7 +2308,7 @@ def checks():
     if fw["enabled"]:
         add("firewall", "ok", "%s backend, policy %s, %d rule(s)%s" % (
             "pve-gateway" if fw["backend"] == "custom" else "Proxmox", fw["policy"], len(fw["rules"]),
-            " - waiting for confirmation" if FW_PENDING.get("deadline") else ""))
+            " - waiting for confirmation" if "firewall" in PENDING else ""))
         if fw["backend"] == "custom" and sh(["pve-firewall", "status"])[1].find("enabled") >= 0:
             add("two firewalls", "info", "the Proxmox firewall is also enabled; pve-gateway's rules run first (INPUT #1)")
     if f2b_installed():
@@ -3080,7 +3073,6 @@ def f2b_install():
 CH_IN = "PVEGW_IN"
 FW_ACTIONS = ("ACCEPT", "DROP", "REJECT")
 FW_PROTOS = ("tcp", "udp", "icmp", "any")
-FW_PENDING = {}   # {"old": firewall cfg, "deadline": ts, "timer": Timer} while a change waits for confirmation
 FW_TEMPLATES = {
     "web": ("Web server (HTTP/HTTPS)", [("ACCEPT", "tcp", "80,443", "")]),
     "mail": ("Mail server", [("ACCEPT", "tcp", "25,465,587,110,995,143,993", "")]),
@@ -3308,48 +3300,17 @@ def apply_fw(cfg, old=None):
     return err
 
 
-def fw_change(new_cfg, user):
-    """Apply now; keep it only if confirmed within 60 s (otherwise the previous firewall comes back)."""
-    old_fw = (FW_PENDING.get("old") if FW_PENDING else None) or STATE["cfg"]["firewall"]
-    if FW_PENDING.get("timer"):
-        FW_PENDING["timer"].cancel()
-    err = apply_fw(new_cfg, STATE["cfg"]["firewall"])
-    if err:
-        apply_fw(STATE["cfg"], new_cfg["firewall"])
-        raise ApiError(err, 500)
-    STATE["cfg"] = new_cfg
-    risky = new_cfg["firewall"]["enabled"]
-
-    def revert():
-        log("firewall change was not confirmed within 60 s - restoring the previous firewall", "warn")
-        cur = STATE["cfg"]["firewall"]
-        STATE["cfg"] = dict(STATE["cfg"], firewall=old_fw)
-        apply_fw(STATE["cfg"], cur)
-        FW_PENDING.clear()
-
-    if risky:
-        t = threading.Timer(60, revert)
-        t.daemon = True
-        t.start()
-        FW_PENDING.update(old=old_fw, deadline=time.time() + 60, timer=t)
-    else:
-        FW_PENDING.clear()
-        save_config(new_cfg)
-    log("%s changed the firewall%s" % (user, " (waiting for confirmation)" if risky else ""))
-
-
-def fw_confirm():
-    if FW_PENDING.get("timer"):
-        FW_PENDING["timer"].cancel()
-    FW_PENDING.clear()
-    save_config(STATE["cfg"])
+def fw_change(new_cfg, user, dry_run=False):
+    """Apply now; an enabled firewall is kept only if confirmed within 60 s (otherwise the previous one comes back)."""
+    return txn(new_cfg, user, "firewall change", confirm=("firewall",) if new_cfg["firewall"]["enabled"] else (),
+               safety="pre-change", dry_run=dry_run)
 
 
 def fw_state(cfg):
     f = cfg["firewall"]
     res = {"settings": f, "safety": [{"action": a, "proto": p, "ports": po, "source": s, "why": w, "iface": i}
                                         for a, p, po, s, w, i in fw_safety(cfg)],
-           "pending": max(0, int(FW_PENDING["deadline"] - time.time())) if FW_PENDING.get("deadline") else 0,
+           "pending": max(0, int(PENDING["firewall"]["deadline"] - time.time())) if "firewall" in PENDING else 0,
            "templates": {k: v[0] for k, v in FW_TEMPLATES.items()}, "other_rules": [], "pve_enabled": None}
     rc, st = sh(["pve-firewall", "status"])
     res["pve_enabled"] = rc == 0 and "enabled" in st
@@ -4094,28 +4055,13 @@ def wg_install():
     threading.Thread(target=job, daemon=True).start()
 
 
-def wg_save(new, old, user, what, forget=()):
-    """Apply WireGuard + the iptables side (NAT / forwarding / firewall port), then save. Keys of removed tunnels /
-    peers (forget) are deleted only after everything worked, so a rollback still has them."""
+def wg_save(new, old, user, what, forget=(), dry_run=False):
+    """Apply WireGuard + the iptables side (NAT / forwarding / firewall port) as one transaction, then save. Keys of
+    removed tunnels / peers (forget) are deleted only after everything worked, so a rollback still has them."""
     with LOCK:
-        err = apply_wg(new, old, user, what)
-        if err:
-            rb = apply_wg(old, new, user, "rollback after failed: " + what)
-            raise ApiError(err + (" (rolling back the other tunnels also failed: %s)" % rb if rb else ""), 500)
-        err = apply_rules(new)
-        if not err and new["firewall"]["enabled"]:
-            err = apply_fw(new)
-        if err:
-            apply_wg(old, new, user, "rollback after failed: " + what)
-            apply_rules(old)
-            if old["firewall"]["enabled"]:
-                apply_fw(old)
-            raise ApiError(err, 500)
-        save_config(new)
-        STATE["cfg"] = new
+        txn(new, user, what, old=old, safety="pre-change", dry_run=dry_run)
         for name in forget:
             wg_forget(name)
-    log("%s %s" % (user, what))
 
 
 # --------------------------------------------------------------------------- sdn (DHCP / IPAM / DNS)
@@ -4606,7 +4552,7 @@ def update_checker():
 
 BACKUP_NAME_RE = re.compile(r"^pve-gateway-\d{8}-\d{6}(?:-[a-z0-9-]{1,24})?\.tar\.gz$")
 BACKUP_MAX = 30 * 1024 * 1024  # uploaded / unpacked size limit
-BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "upload": 10}
+BACKUP_KEEP = {"daily": 7, "manual": 20, "pre-restore": 10, "pre-change": 20, "upload": 10}
 # which config keys each restorable part covers; host-specific keys (listen, port, cert, key, nginx_conf,
 # nginx_stream_conf, acme_webroot, letsencrypt_dir, protected_ports) are never taken from a backup
 BACKUP_PARTS = {
@@ -4710,10 +4656,7 @@ def store_backup(data, reason):
     while os.path.exists(os.path.join(d, name)):  # two in the same second
         time.sleep(1)
         name = "pve-gateway-%s-%s.tar.gz" % (time.strftime("%Y%m%d-%H%M%S"), reason)
-    fd = os.open(os.path.join(d, name + ".tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(os.path.join(d, name + ".tmp"), os.path.join(d, name))
+    atomic_write(os.path.join(d, name), data, 0o600)
     same = sorted(f for f in os.listdir(d) if BACKUP_NAME_RE.match(f) and f.endswith("-%s.tar.gz" % reason))
     for old in same[:-BACKUP_KEEP.get(reason, 10)]:
         os.remove(os.path.join(d, old))
@@ -4808,11 +4751,7 @@ def list_backups():
 
 
 def _write_secret_file(path, data):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(path + ".tmp", path)
+    atomic_write(path, data, 0o600, 0o700)
 
 
 def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True):
@@ -4876,13 +4815,12 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                 if not files.get("wireguard/%s.key" % t["id"]) and not wg_secret(t["id"] + ".key"):
                     raise ApiError("the backup has no private key for tunnel %s (made without secrets) - restore it "
                                    "without \"WireGuard VPN\", or use a backup that includes secrets" % t["name"])
-        safety_data, _ = make_backup(old, secrets=True, certs=False, reason="pre-restore")
-        safety = store_backup(safety_data, "pre-restore")
+        safety = safety_backup(old, "pre-restore")
         before = {p: (open(p, "rb").read() if os.path.exists(p) else None) for p in writes}
         for p, data in writes.items():
             _write_secret_file(p, data)
 
-        def rollback():
+        def undo():  # the secret files go back too when applying fails
             for p, data in before.items():
                 if data is None:
                     try:
@@ -4891,19 +4829,16 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                         pass
                 else:
                     _write_secret_file(p, data)
-            apply_rules(old)
-            apply_nginx(old)
-            apply_wg(old, new, user, "rollback of a failed restore")
-            if old["fail2ban"]["managed"] or new["fail2ban"]["managed"]:
-                apply_f2b(old)
-        err = apply_rules(new) or apply_nginx(new) or apply_wg(new, old, user, "restore of backup %s" % name)
-        if not err and (old["fail2ban"] != new["fail2ban"]):
-            err = apply_f2b(new)
-        if err:
-            rollback()
-            raise ApiError("restore failed, nothing was changed: %s" % err, 500)
-        save_config(new)
-        STATE["cfg"] = new
+        if "firewall" in parts:
+            new["firewall"] = fw_new
+        # a restored, enabled firewall gets the usual keep-or-revert window; the CLI has no browser to confirm in
+        confirm = ("firewall",) if "firewall" in parts and fw_window and fw_new["enabled"] else ()
+        try:
+            txn(new, user, "restore of backup %s (%s)" % (name, ", ".join(parts)), old=old, confirm=confirm, undo=undo)
+        except ApiError as e:
+            msg = str(e)
+            raise ApiError(("restore failed: %s" if "nothing was changed" in msg or "also failed" in msg else
+                            "restore failed, nothing was changed: %s") % msg, 500)
         restored_certs = []
         if "domains" in parts:
             restored_certs, skipped = restore_certs(new, files, links)
@@ -4911,23 +4846,13 @@ def restore_backup(name, parts, user, client_ip=None, host=None, fw_window=True)
                 apply_nginx(new)
             if skipped:
                 warnings.append("certificates already on this host were kept: " + ", ".join(skipped))
-        if "firewall" in parts and fw_window:
-            fw_change(dict(new, firewall=fw_new), user)
-        elif "firewall" in parts:  # CLI: no browser to confirm in - applied and saved directly
-            new = dict(new, firewall=fw_new)
-            err = apply_fw(new, old["firewall"])
-            if err:
-                warnings.append("firewall not restored: %s" % err)
-            else:
-                save_config(new)
-                STATE["cfg"] = new
         missing = [d["domain"] for d in new["domains"] if "domains" in parts and d["enabled"] and d["tls"] == "letsencrypt"
                    and not cert_info(new, d["domain"], fresh=True)["exists"]]
         if missing:
             warnings.append("no certificate yet for %s - click Cert on the Domains tab" % ", ".join(missing[:5]))
     log("%s restored %s from %s (safety backup: %s)" % (user, ", ".join(parts), name, safety))
     return {"ok": True, "safety": safety, "certs": restored_certs, "warnings": warnings,
-            "firewall_pending": bool(FW_PENDING.get("deadline"))}
+            "firewall_pending": "firewall" in PENDING}
 
 
 def restore_certs(cfg, files, links):
@@ -4977,6 +4902,347 @@ def backup_loop():
         except Exception as e:  # never let the loop die
             log("daily backup failed: %s" % e, "error")
         time.sleep(3600)
+
+
+# --------------------------------------------------------------------------- transactions
+# Every change that touches the host goes through txn(): Validate (the caller) -> safety backup (where required) ->
+# Dry-run (build + test) -> Apply -> Verify -> Commit (save_config). If a step fails, the parts already applied go
+# back to the previous config, that is verified too, and the error says which state the host is in.
+# Risky parts (the firewall; later outbound NAT on the WAN and gateway bridge IPs) are commit-confirmed: applied, but
+# saved only once the admin confirms within CONFIRM_SECONDS. A server-side timer reverts them otherwise, so a lost
+# browser or session can't leave the host locked out.
+
+CONFIRM_SECONDS = 60
+PENDING = {}  # component -> {"old": {cfg key: value}, "deadline": ts, "timer": Timer, "token": object, "user", "what"}
+CONFIRMABLE = {"firewall": ("firewall",)}  # component -> the config keys a pending change holds back
+SECRET_FIELDS = ("pass_hash", "telegram_token", "webhook", "private_key", "preshared_key", "psk", "password", "secret")
+
+
+class DryRun(Exception):
+    """Raised by txn(dry_run=True): the HTTP layer answers 200 with the preview, nothing was changed."""
+
+    def __init__(self, preview):
+        Exception.__init__(self, "dry run")
+        self.preview = preview
+
+
+def atomic_write(path, data, mode=0o600, dir_mode=None):
+    """Write <path>.tmp, fsync, rename: readers never see half a file. data: str or bytes; None removes the file."""
+    if data is None:
+        if os.path.lexists(path):
+            os.remove(path)
+        return
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, **({"mode": dir_mode} if dir_mode else {}))
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)  # O_CREAT's mode is ignored for an existing .tmp
+        with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def _secret_key(k):
+    return any(s in str(k).lower() for s in SECRET_FIELDS)
+
+
+def _masked(v, key=""):
+    if _secret_key(key):
+        return "(hidden)" if v else v
+    if isinstance(v, dict):
+        return {k: _masked(x, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_masked(x) for x in v]
+    return v
+
+
+def _brief(v, key=""):
+    v = _masked(v, key)
+    s = v if isinstance(v, str) else json.dumps(v, sort_keys=True, ensure_ascii=False)
+    return s if len(s) <= 120 else s[:117] + "..."
+
+
+def _item_label(x):
+    for k in ("name", "domain", "zone", "ext_port", "bridge"):
+        if x.get(k):
+            return str(x[k])
+    return str(x.get("id", "?"))
+
+
+def _keyed(v):
+    return isinstance(v, list) and all(isinstance(x, dict) and "id" in x for x in v)
+
+
+def cfg_diff(old, new, path=""):
+    """What changes between two configs: [{"op": add|remove|change, "path", "old", "new"}], secrets hidden.
+    Lists of objects are matched by id, so editing one rule shows as that rule's fields, not as a new list."""
+    out = []
+
+    def d(op, p, o, n, key=""):
+        out.append({"op": op, "path": p, "old": None if o is None else _brief(o, key),
+                    "new": None if n is None else _brief(n, key)})
+    if isinstance(old, dict) and isinstance(new, dict):
+        for k in sorted(set(old) | set(new), key=str):
+            p = "%s.%s" % (path, k) if path else str(k)
+            if k not in old:
+                d("add", p, None, new[k], k)
+            elif k not in new:
+                d("remove", p, old[k], None, k)
+            elif old[k] != new[k]:
+                if _secret_key(k):
+                    d("change", p, "(hidden)", "(hidden)")
+                else:
+                    out.extend(cfg_diff(old[k], new[k], p))
+    elif _keyed(old) and _keyed(new) and (old or new):
+        ob, nb = {x["id"]: x for x in old}, {x["id"]: x for x in new}
+        for x in old:
+            if x["id"] not in nb:
+                d("remove", "%s[%s]" % (path, _item_label(x)), x, None)
+        for x in new:
+            p = "%s[%s]" % (path, _item_label(x))
+            if x["id"] not in ob:
+                d("add", p, None, x)
+            elif ob[x["id"]] != x:
+                out.extend(cfg_diff(ob[x["id"]], x, p))
+        if [i for i in (x["id"] for x in old) if i in nb] != [i for i in (x["id"] for x in new) if i in ob]:
+            d("change", path + " (order)", [_item_label(x) for x in old], [_item_label(x) for x in new])
+    else:
+        d("change", path, old, new, path.rsplit(".", 1)[-1])
+    return out
+
+
+def fmt_diff(x):
+    return {"add": "+ %s = %s" % (x["path"], x["new"]), "remove": "- %s (was %s)" % (x["path"], x["old"])}.get(
+        x["op"], "~ %s: %s -> %s" % (x["path"], x["old"], x["new"]))
+
+
+def _nginx_view(cfg):
+    if not cfg.get("domains") and not proxy_rules(cfg):
+        return None
+    return build_nginx(cfg), build_nginx_stream(cfg, True)
+
+
+def _fw_changed(o, n):
+    return o["firewall"] != n["firewall"] or (n["firewall"]["enabled"] and fw_safety(o) != fw_safety(n))
+
+
+def _verify_rules(cfg):
+    return None if DRY_RUN or hooks_active() else "pve-gateway's iptables hooks are missing after the apply"
+
+
+def _test_rules(cfg):
+    if DRY_RUN:
+        return None
+    rc, out = run(["iptables-restore", "--test", "--noflush"], build_ruleset(cfg), check_only=True)
+    return None if rc == 0 else "iptables-restore --test: " + out[-300:]
+
+
+def _test_fw(cfg):
+    if cfg["firewall"]["backend"] != "custom" or DRY_RUN:
+        return None
+    for v6, restore in ((False, "iptables-restore"), (True, "ip6tables-restore")):
+        rc, out = run([restore, "--test", "--noflush"], fw_iptables(cfg, v6), check_only=True)
+        if rc != 0:
+            return "%s --test: %s" % (restore, out[-300:])
+    return None
+
+
+def _fw_artifact(cfg):
+    if cfg["firewall"]["backend"] == "custom":
+        return fw_iptables(cfg, False) + fw_iptables(cfg, True)
+    rows = [(a, p, ",".join(po), s or "any", why) for a, p, po, s, why, _ in fw_safety(cfg)] if cfg["firewall"]["enabled"] else []
+    rows += [(r["action"], r["proto"], ",".join(r["ports"]), r["source"] or "any", r["comment"] or r["id"])
+             for r in cfg["firewall"]["rules"] if r["enabled"] and cfg["firewall"]["enabled"]]
+    return "".join("%s %s %s from %s (%s)\n" % r for r in rows) or "(no pve-gateway rules in the Proxmox firewall)\n"
+
+
+def _wg_artifact(o, n):
+    ob = {t["id"]: t for t in o["wireguard"]["tunnels"]}
+    out = []
+    for t in n["wireguard"]["tunnels"]:
+        if ob.get(t["id"]) != t:
+            conf = re.sub(r"(?m)^(PrivateKey|PresharedKey) = .*$", r"\1 = (hidden)", wg_server_conf(t))
+            out.append("# %s\n%s" % (wg_conf_path(t), scrub(conf)))
+    gone = [t["name"] for t in o["wireguard"]["tunnels"] if t["id"] not in {x["id"] for x in n["wireguard"]["tunnels"]}]
+    if gone:
+        out.append("# stopped and removed: %s\n" % ", ".join(gone))
+    return "\n".join(out)
+
+
+# (key, changed(old, new), apply(new, old, user, what) -> error, verify(cfg) -> error, test(cfg) -> error,
+#  artifact(old, new) -> text). Applied in this order and rolled back in reverse.
+COMPONENTS = (
+    ("wireguard", lambda o, n: o["wireguard"]["tunnels"] != n["wireguard"]["tunnels"],
+     lambda n, o, u, w: apply_wg(n, o, u, w), None, None, _wg_artifact),
+    ("rules", lambda o, n: build_ruleset(o) != build_ruleset(n), lambda n, o, u, w: apply_rules(n),
+     _verify_rules, _test_rules, lambda o, n: build_ruleset(n)),
+    ("nginx", lambda o, n: _nginx_view(o) != _nginx_view(n), lambda n, o, u, w: apply_nginx(n), None, None,
+     lambda o, n: "\n".join(x for x in (_nginx_view(n) or ("(no nginx config)",)) if x)),
+    ("firewall", _fw_changed, lambda n, o, u, w: apply_fw(n, o["firewall"]), None, _test_fw, lambda o, n: _fw_artifact(n)),
+    ("fail2ban", lambda o, n: o["fail2ban"] != n["fail2ban"], lambda n, o, u, w: apply_f2b(n), None, None,
+     lambda o, n: json.dumps(n["fail2ban"], indent=2) + "\n"),
+)
+COMP = {c[0]: c for c in COMPONENTS}
+
+
+def changed_components(old, new):
+    """The parts of the host a config change touches, in apply order - only those are applied."""
+    return [c[0] for c in COMPONENTS if c[1](old, new)]
+
+
+def safety_backup(cfg, reason="pre-change"):
+    """A local backup of the config (with secrets) before a risky change, so it can be undone from Settings > Backups."""
+    try:
+        data, _ = make_backup(cfg, secrets=True, certs=False, reason=reason)
+        return store_backup(data, reason)
+    except (OSError, ApiError, tarfile.TarError) as e:
+        raise ApiError("cannot take the safety backup, nothing was changed: %s" % e, 500)
+
+
+def txn_preview(old, new, comps, diff, confirm):
+    res = {"dry_run": True, "changes": diff, "components": comps, "confirm": confirm, "tests": {}, "artifacts": {}}
+    for c in comps:
+        _, _, _, _, test, artifact = COMP[c]
+        res["tests"][c] = (test(new) if test else None) or "ok"
+        try:
+            res["artifacts"][c] = artifact(old, new)
+        except (ApiError, OSError, ValueError) as e:
+            res["artifacts"][c] = "(cannot build: %s)" % e
+    return res
+
+
+def _apply_parts(keys, new, old, user, what):
+    """Apply the given components (in COMPONENTS order) -> [error per failed part]."""
+    errs = []
+    for c in keys:
+        _, _, apply, verify, _, _ = COMP[c]
+        err = apply(new, old, user, what) or (verify(new) if verify else None)
+        if err:
+            errs.append("%s: %s" % (c, err))
+    return errs
+
+
+def txn(new, user, what, old=None, confirm=(), safety=None, dry_run=False, undo=None):
+    """Apply a validated config and save it, or change nothing. confirm: components kept only if confirmed in time
+    (pending_confirm); safety: take a safety backup (reason) first; undo: called after a rollback (e.g. to restore
+    files the caller wrote). -> {"changed", "changes", "pending", "safety"}; raises ApiError or DryRun."""
+    with LOCK:
+        old = STATE["cfg"] if old is None else old
+        diff = cfg_diff(old, new)
+        comps = changed_components(old, new)
+        confirm = [c for c in confirm if c in comps]
+        if dry_run:
+            raise DryRun(txn_preview(old, new, comps, diff, confirm))
+        for c in comps:  # dry-run first: a ruleset iptables-restore refuses never reaches the host
+            test = COMP[c][4]
+            err = test(new) if test else None
+            if err:
+                raise ApiError("%s - nothing was changed" % err, 400)
+        saved = safety_backup(old, safety) if safety and comps else None
+        applied, err = [], None
+        for c in comps:
+            applied.append(c)
+            errs = _apply_parts([c], new, old, user, what)
+            if errs:
+                err = errs[0].split(": ", 1)[1]
+                break
+        if err:
+            problems = _apply_parts(list(reversed(applied)), old, new, user, "rollback: " + what)
+            if undo:
+                undo()
+            log("%s: %s failed (%s) - %s" % (user, what, err, "rolled back" if not problems else
+                                               "ROLLBACK FAILED: " + "; ".join(problems)), "error")
+            if problems:
+                raise ApiError("%s (restoring the previous configuration also failed: %s)" % (err, "; ".join(problems)), 500)
+            raise ApiError(err, 500)
+        for c in list(PENDING):  # the admin changed a pending part again, to something that needs no confirmation
+            if c not in confirm and any(old.get(k) != new.get(k) for k in CONFIRMABLE[c]):
+                _pending_drop(c)
+        for c in confirm:
+            pending_start(c, old, user, what)
+        STATE["cfg"] = new
+        save_config(new)  # pending parts are saved with their previous values
+    log("%s: %s (%s)%s" % (user, what, ", ".join(comps) or "settings only",
+                          " - waiting for confirmation" if confirm else ""))
+    for x in diff[:100]:
+        log("  " + fmt_diff(x), "debug")
+    return {"changed": comps, "changes": diff, "pending": confirm, "safety": saved}
+
+
+def persisted(cfg):
+    """The config as it is saved: parts waiting for confirmation keep their previous value on disk."""
+    held = {}
+    for p in PENDING.values():
+        held.update(p["old"])
+    return dict(cfg, **held) if held else cfg
+
+
+def pending_start(comp, old, user, what):
+    p = PENDING.get(comp)
+    if p:  # changed again within the window: going back still means the last confirmed state
+        p["timer"].cancel()
+        held = p["old"]
+    else:
+        held = {k: json.loads(json.dumps(old[k])) for k in CONFIRMABLE[comp]}
+    token = object()
+    t = threading.Timer(CONFIRM_SECONDS, pending_revert, args=(comp, "timer", token))
+    t.daemon = True
+    PENDING[comp] = {"old": held, "deadline": time.time() + CONFIRM_SECONDS, "timer": t, "token": token,
+                     "user": user, "what": what}
+    t.start()
+
+
+def _pending_drop(comp):
+    p = PENDING.pop(comp, None)
+    if p:
+        p["timer"].cancel()
+
+
+def pending_confirm(comp, user):
+    with LOCK:
+        if comp not in PENDING:
+            raise ApiError("nothing to confirm - the change was already reverted or kept", 409)
+        what = PENDING[comp]["what"]
+        _pending_drop(comp)
+        save_config(STATE["cfg"])
+    log("%s confirmed: %s" % (user, what))
+
+
+def pending_revert(comp, user, token=None):
+    """Put the held-back part back (Revert button or the timer). -> list of problems."""
+    with LOCK:
+        p = PENDING.get(comp)
+        if not p or (token is not None and p["token"] is not token):
+            return []  # already confirmed / reverted, or a newer change restarted the window
+        _pending_drop(comp)
+        cur = STATE["cfg"]
+        back = dict(cur, **p["old"])
+        problems = _apply_parts(changed_components(cur, back), back, cur, user, "revert: " + p["what"])
+        STATE["cfg"] = back
+        save_config(back)
+    if token is not None:
+        log("%s was not confirmed within %d s - the previous state is back" % (p["what"], CONFIRM_SECONDS), "warn")
+    else:
+        log("%s reverted: %s" % (user, p["what"]))
+    for x in problems:
+        log("revert: " + x, "error")
+    return problems
+
+
+def pending_state():
+    now = time.time()
+    return [{"component": c, "what": p["what"], "user": p["user"], "seconds": max(0, int(p["deadline"] - now))}
+            for c, p in sorted(PENDING.items())]
 
 
 # --------------------------------------------------------------------------- auth
@@ -5068,6 +5334,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def dry_run(self):
+        return "dry_run=1" in (urllib.parse.urlsplit(self.path).query or "")
+
     def body(self):
         raw = (self.headers.get("Content-Length") or "0").strip()
         if not raw.isdigit():  # "-1" would make rfile.read() read until the client hangs up
@@ -5151,6 +5420,8 @@ class Handler(BaseHTTPRequestHandler):
             if not user:
                 return self.send(401, {"error": "login required"})
             self.api(method, path, user)
+        except DryRun as e:  # ?dry_run=1: what would change, nothing applied
+            self.send(200, e.preview)
         except ApiError as e:
             self.send(e.code, {"error": str(e)})
         except Exception:
@@ -5222,6 +5493,7 @@ class Handler(BaseHTTPRequestHandler):
                 "domains": cfg["domains"], "domain_status": domain_status(cfg), "acme_email": cfg.get("acme_email", ""),
                 "wildcards": cfg["wildcards"], "wildcard_status": wildcard_status(cfg), "dns_providers": DNS_PROVIDERS,
                 "nginx": {"last_apply": NGINX["last_apply"], "last_error": NGINX["last_error"]},
+                "pending": pending_state(),
             })
         if path == "/api/wireguard" and method == "GET":
             tunnels = []
@@ -5268,21 +5540,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/firewall" and method == "PUT":
             with LOCK:
                 new = dict(STATE["cfg"], firewall=validate_fw(self.body(), STATE["cfg"]["firewall"], STATE["cfg"]))
-            fw_change(new, user)
+                fw_change(new, user, self.dry_run())
             return self.send(200, dict(fw_state(STATE["cfg"]), client_ip=self.client_ip()))
-        if path == "/api/firewall/confirm" and method == "POST":
-            fw_confirm()
-            log("%s confirmed the firewall change" % user)
-            return self.send(200, {"ok": True})
-        if path == "/api/firewall/revert" and method == "POST":
-            if FW_PENDING.get("timer"):
-                FW_PENDING["timer"].cancel()
-                old = FW_PENDING["old"]
-                cur = STATE["cfg"]["firewall"]
-                STATE["cfg"] = dict(STATE["cfg"], firewall=old)
-                apply_fw(STATE["cfg"], cur)
-                FW_PENDING.clear()
-            return self.send(200, {"ok": True})
+        if path in ("/api/firewall/confirm", "/api/firewall/revert") and method == "POST":  # older UIs
+            path = "/api/pending/firewall/" + path.rsplit("/", 1)[1]
+        if path == "/api/pending" and method == "GET":
+            return self.send(200, {"pending": pending_state()})
+        m = re.match(r"^/api/pending/([a-z_]{1,20})/(confirm|revert)$", path)
+        if m and method == "POST":
+            if m.group(2) == "confirm":
+                pending_confirm(m.group(1), user)
+                return self.send(200, {"ok": True})
+            return self.send(200, {"ok": True, "problems": pending_revert(m.group(1), user)})
         m = re.match(r"^/api/firewall/template/([\w-]{1,30})$", path)
         if m and method == "GET":
             return self.send(200, {"rules": fw_template_rules(m.group(1))})
@@ -5295,12 +5564,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/fail2ban" and method == "PUT":
             with LOCK:
                 new = dict(STATE["cfg"], fail2ban=validate_f2b(self.body(), STATE["cfg"]["fail2ban"]))
-                err = apply_f2b(new)
-                if err:
-                    raise ApiError(err, 500)
-                save_config(new)
-                STATE["cfg"] = new
-            log("%s changed fail2ban settings" % user)
+                txn(new, user, "fail2ban settings", dry_run=self.dry_run())
             return self.send(200, {"ok": True})
         m = re.match(r"^/api/fail2ban/(ban|unban|unban-all)$", path)
         if m and method == "POST":
@@ -5407,14 +5671,7 @@ class Handler(BaseHTTPRequestHandler):
                     new["allowed_hosts"] = parse_hostnames(d["allowed_hosts"])
                 if "auto_update" in d:
                     new["auto_update"] = bool(d["auto_update"])
-                changed = [k for k in NGINX_SETTINGS if k in d and bool(d[k]) != bool(new.get(k, DEFAULTS[k]))]
-                if changed:
-                    new.update({k: bool(d[k]) for k in changed})
-                    err = apply_nginx(new)  # nginx -t first; the old config stays on failure
-                    if err:
-                        raise ApiError(err, 500)
-                    log("%s changed nginx settings: %s" % (user, ", ".join("%s %s" % (k, "on" if new[k] else "off")
-                                                                            for k in changed)))
+                new.update({k: bool(d[k]) for k in NGINX_SETTINGS if k in d})
                 if "allowed_users" in d:
                     users = [u.strip() for u in _as_list(d["allowed_users"]) if u.strip()]
                     bad = [u for u in users if not re.match(r"^[\w.-]{1,64}@[\w.-]{1,64}$", u)]
@@ -5428,8 +5685,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not host_allowed(self.headers.get("Host"), new):
                     raise ApiError("this would lock you out: you opened the UI as %r, keep it in allowed hostnames"
                                    % self.headers.get("Host"))
-                save_config(new)
-                STATE["cfg"] = new
+                # nginx settings are checked with nginx -t; a changed UI allow list also updates the firewall's
+                # safety rule for the UI port
+                txn(new, user, "settings", dry_run=self.dry_run())
             log("%s changed settings: allow %s, hosts %s, users %s, auto-update %s" % (
                 user, ", ".join(new["ui_allow"]) or "anyone", ", ".join(new["allowed_hosts"]) or "-",
                 ", ".join(new.get("allowed_users", [])), "on" if new.get("auto_update") else "off"))
@@ -5524,21 +5782,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise ApiError("method not allowed", 405)
             new = dict(cfg, rules=rules)
-            err = apply_rules(new)  # atomic: on failure the old rules stay in place
-            if not err and (proxy_rules(new) or proxy_rules(cfg)):
-                err = apply_nginx(new)  # PROXY protocol rules live in nginx (old config restored on failure)
-            if not err and new["firewall"]["enabled"] and proxy_rules(new) != proxy_rules(cfg):
-                err = apply_fw(new)  # nginx's ports must be open in the host firewall
-            if err:
-                apply_rules(cfg)
-                if proxy_rules(new) or proxy_rules(cfg):
-                    apply_nginx(cfg)
-                    if new["firewall"]["enabled"]:
-                        apply_fw(cfg)
-                raise ApiError(err, 500)
-            save_config(new)
-            STATE["cfg"] = new
-            log("%s %s %s" % (user, method, rid or "new rule"))
+            # iptables, plus nginx for PROXY protocol rules and the firewall's safety ports when those change
+            txn(new, user, "%s rule %s" % (method, rid or "new"), dry_run=self.dry_run())
         return self.send(200, {"ok": True, "rules": new["rules"]})
 
 
@@ -5652,17 +5897,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not EMAIL_RE.match(email):
                     raise ApiError("invalid Let's Encrypt email")
                 new["acme_email"] = email
-            err = apply_nginx(new)  # validated with nginx -t, old config restored on failure
-            if err:
-                raise ApiError(err, 500)
-            if owns_web_ports(new) != owns_web_ports(cfg):
-                err = apply_rules(new)  # take / release ports 80/443
-                if err:
-                    apply_nginx(cfg)
-                    raise ApiError(err, 500)
-            save_config(new)
-            STATE["cfg"] = new
-            log("%s %s domain %s" % (user, method, dom["domain"] if dom else did))
+            # nginx (checked with nginx -t), plus iptables / firewall when ports 80/443 are taken or released
+            txn(new, user, "%s domain %s" % (method, dom["domain"] if dom else did), dry_run=self.dry_run())
         want = bool(dom) and cert_needed(new, dom, old)
         if want:
             issue_cert(dom["id"])
@@ -5682,8 +5918,9 @@ class Handler(BaseHTTPRequestHandler):
 
         def save(what):
             try:
-                wg_save(dict(cfg, wireguard=dict(cfg["wireguard"], tunnels=tunnels)), cfg, user, what, forget)
-            except ApiError:
+                wg_save(dict(cfg, wireguard=dict(cfg["wireguard"], tunnels=tunnels)), cfg, user, what, forget,
+                        dry_run=self.dry_run())
+            except (ApiError, DryRun):  # a preview leaves no new keys behind either
                 for k in created:
                     wg_forget(k)
                 raise
@@ -7461,6 +7698,17 @@ I18N = {
     "update nginx (no configuration workaround)": ["обновите nginx (обойти настройками нельзя)", "nginx ni yangilang (sozlamalar bilan chetlab oʻtib boʻlmaydi)"],
     "update nginx, or turn TLS session tickets off in Settings > Domains (nginx)": ["обновите nginx или выключите TLS session tickets в Настройки > Домены (nginx)", "nginx ni yangilang yoki Sozlamalar > Domenlar (nginx) da TLS session tickets ni oʻchiring"],
     "update nginx (affects domains with an HTTPS upstream)": ["обновите nginx (затрагивает домены с HTTPS-бэкендом)", "nginx ni yangilang (HTTPS upstream boʻlgan domenlarga taʼsir qiladi)"],
+    # Transactions and confirmation
+    "cannot take the safety backup, nothing was changed: {0}": ["не удалось сделать страховочный бэкап, ничего не изменено: {0}", "himoya bekapini yaratib boʻlmadi, hech narsa oʻzgarmadi: {0}"],
+    "nothing to confirm - the change was already reverted or kept": ["нечего подтверждать - изменение уже отменено или сохранено", "tasdiqlanadigan narsa yoʻq - oʻzgarish allaqachon bekor qilingan yoki saqlangan"],
+    "{0} - nothing was changed": ["{0} - ничего не изменено", "{0} - hech narsa oʻzgarmadi"],
+    "{0} (restoring the previous configuration also failed: {1})": ["{0} (восстановить предыдущую конфигурацию тоже не удалось: {1})", "{0} (oldingi konfiguratsiyani tiklash ham amalga oshmadi: {1})"],
+    "restore failed: {0}": ["восстановление не удалось: {0}", "tiklash amalga oshmadi: {0}"],
+    "pve-gateway's iptables hooks are missing after the apply": ["после применения нет переходов iptables в цепочки pve-gateway", "qoʻllangandan keyin pve-gateway zanjirlariga iptables oʻtishlari yoʻq"],
+    "Applies: {0}": ["Применяется: {0}", "Qoʻllanadi: {0}"],
+    "Nothing on the host changes.": ["На хосте ничего не меняется.", "Xostda hech narsa oʻzgarmaydi."],
+    "No changes.": ["Изменений нет.", "Oʻzgarishlar yoʻq."],
+    "… and {0} more": ["… и ещё {0}", "… va yana {0} ta"],
     # WireGuard lifecycle and health
     "/etc/wireguard/{0}.conf exists and isn't managed by pve-gateway - pick another name": ["/etc/wireguard/{0}.conf уже существует и не управляется pve-gateway - выберите другое имя", "/etc/wireguard/{0}.conf mavjud va pve-gateway tomonidan boshqarilmaydi - boshqa nom tanlang"],
     "interface {0} already exists on this host and isn't managed by pve-gateway - pick another name": ["интерфейс {0} уже есть на этом хосте и не управляется pve-gateway - выберите другое имя", "{0} interfeysi bu xostda allaqachon bor va pve-gateway tomonidan boshqarilmaydi - boshqa nom tanlang"],
@@ -7579,6 +7827,7 @@ INDEX_HTML = r"""<!doctype html>
     <span id="who" class="muted"></span>
     <button id="logout" class="ghost">Sign out</button>
   </header>
+  <div id="pendingBar" hidden></div>
   <main id="view-rules">
     <div class="bar">
       <button id="addBtn">+ Add rule</button>
@@ -7667,9 +7916,6 @@ INDEX_HTML = r"""<!doctype html>
   <main id="view-security" hidden>
     <div class="sub-head" style="margin-top:0"><h2>Firewall</h2><span id="fwState"></span><span class="spacer"></span>
       <span id="fwDirty" class="muted small"></span><button type="button" id="fwApply">Apply</button></div>
-    <div id="fwPending" class="card banner warn-banner" hidden>The new firewall is active. <b>Can you still reach this page?</b>
-      It is reverted in <b id="fwLeft"></b> s unless you keep it.
-      <span class="spacer"></span><button type="button" id="fwKeep">Keep</button><button type="button" class="ghost" id="fwRevert">Revert now</button></div>
     <p id="fwErr" class="err"></p>
     <div class="card form-card">
       <div class="grid">
@@ -8047,6 +8293,7 @@ INDEX_HTML = r"""<!doctype html>
   <form method="dialog">
     <h2 id="askTitle"></h2>
     <p id="askText" class="muted"></p>
+    <div id="askExtra"></div>
     <div class="actions"><button value="no" class="ghost">Cancel</button><button value="yes" id="askOk">OK</button></div>
   </form>
 </dialog>
@@ -8120,6 +8367,9 @@ h1.brand{display:flex;align-items:center;gap:9px}h1.brand img{flex:none;border-r
 code{font-size:12px;background:var(--line);padding:1px 4px;border-radius:4px}
 header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
 main{max-width:1200px;margin:0 auto;padding:16px 20px}
+.preview{margin:4px 0 8px}.preview-list{max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--bg)}
+.preview-list>div{white-space:pre-wrap;word-break:break-all}.diff-add{color:var(--ok)}.diff-remove{color:var(--bad)}.diff-change{color:var(--warn)}
+#pendingBar{max-width:1200px;margin:0 auto;padding:16px 20px 0}#pendingBar .warn-banner{margin-bottom:0}#pendingBar .warn-banner+.warn-banner{margin-top:8px}
 .spacer{flex:1}.muted{color:var(--muted)}.small{font-size:12px}.pad{padding:16px;margin:0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px}
 .scroll{overflow-x:auto}
@@ -8220,7 +8470,7 @@ form > .hint{margin:12px 0 0}
 tr.sub td:first-child{padding-left:22px}#sdnZones td .chip{margin-left:6px;font-family:inherit}
 .mockbar{padding:12px 14px;margin-bottom:12px;display:flex;flex-direction:column;gap:6px;border-style:dashed;border-color:var(--warn)}
 .mockbtns{display:flex;flex-wrap:wrap;gap:6px}.mockbtns button{padding:4px 10px;font-size:12px}
-@media (max-width:560px){.grid{grid-template-columns:1fr}header,main{padding-left:16px;padding-right:16px}}
+@media (max-width:560px){.grid{grid-template-columns:1fr}header,main,#pendingBar{padding-left:16px;padding-right:16px}}
 """
 
 APP_JS = r"""
@@ -8319,13 +8569,27 @@ async function api(method, path, body) {
 }
 
 // Confirmation for every change: ask(title, detail, okLabel, danger) -> Promise<boolean>. Escape / Cancel = no.
-function ask(title, text, ok, danger) {
+function ask(title, text, ok, danger, extra) {
   const d = $('#askDlg');
   if (d.open) { d.returnValue = ''; d.onclose && d.onclose(); d.onclose = null; d.close(); }  // a second click: the first question is cancelled
   $('#askTitle').textContent = title; $('#askText').textContent = text || ''; $('#askText').hidden = !text;
+  $('#askExtra').replaceChildren(...(extra ? [extra] : []));
   $('#askOk').textContent = ok || 'Save'; $('#askOk').classList.toggle('danger', !!danger);
   d.returnValue = '';
   return new Promise(res => { d.onclose = () => res(d.returnValue === 'yes'); d.showModal(); $('#askOk').focus(); });
+}
+// What a change would do (?dry_run=1 answer): the config differences, failed checks, and the parts it applies.
+function previewBox(p) {
+  const sym = {add: '+', remove: '−', change: '~'};
+  const rows = (p.changes || []).slice(0, 40).map(c => el('div', {class: 'mono small'},
+    el('span', {class: 'diff-' + c.op, textContent: sym[c.op] + ' '}), el('span', {class: 'no-tr', textContent: c.path}),
+    c.op === 'change' ? el('span', {class: 'muted no-tr', textContent: ': ' + c.old + ' → ' + c.new}) : null));
+  const bad = Object.entries(p.tests || {}).filter(([, v]) => v !== 'ok');
+  return el('div', {class: 'preview'},
+    el('p', {class: 'muted small', textContent: p.components.length ? 'Applies: ' + p.components.join(', ') : 'Nothing on the host changes.'}),
+    ...bad.map(([k, v]) => el('p', {class: 'err', textContent: k + ': ' + v})),
+    rows.length ? el('div', {class: 'preview-list'}, ...rows) : el('p', {class: 'muted small', textContent: 'No changes.'}),
+    (p.changes || []).length > 40 ? el('p', {class: 'muted small', textContent: '… and ' + (p.changes.length - 40) + ' more'}) : null);
 }
 // Checkbox toggles: put the box back when the change is not confirmed.
 async function askToggle(e, what) {
@@ -8371,15 +8635,59 @@ async function load() {
   S = await api('GET', '/api/state' + (view === 'domains' && !(load.n++ % 6) ? '?ports=1' : ''));  // ports check every ~30s
   if (S.web_ports === null && prev) S.web_ports = prev;
   $('#login').hidden = true; $('#app').hidden = false;
+  setPending(S.pending);
   render();
   if (!load.started) { load.started = true; setView(); }
   if (!timer) timer = setInterval(() => {
     if (!document.hidden && view !== 'debug' && view !== 'settings' && ![...document.querySelectorAll('dialog')].some(x => x.open)) load().catch(() => {});
+    else if (PEND.length) loadPending();
     if (!document.hidden && view === 'monitor' && !$('#monDlg').open) loadMonitor();
     if (!document.hidden && view === 'security') { loadSecurity(); if (!$('#fwDlg').open) loadFirewall(); }
     if (!document.hidden && view === 'vpn' && ![...document.querySelectorAll('dialog')].some(x => x.open)) loadVpn();
     if (!document.hidden && view === 'network' && ![...document.querySelectorAll('dialog')].some(x => x.open)) loadNetwork();
   }, 5000);
+}
+
+// ---- changes waiting for confirmation (firewall, ...): applied now, reverted by the server unless kept in time
+const PEND_TEXT = {firewall: 'The new firewall is active.'};
+let PEND = [], pendTick = null, PEND_LEFT = {};
+function loadPending() { return api('GET', '/api/pending').then(r => setPending(r.pending)).catch(() => {}); }
+function setPending(list) {
+  list = list || [];
+  const key = l => l.map(p => p.component).join(',');
+  const same = key(list) === key(PEND);
+  PEND = list.map(p => Object.assign({}, p, {until: Date.now() + p.seconds * 1000}));
+  if (!same) renderPending();
+  if (PEND.length && !pendTick) pendTick = setInterval(tickPending, 1000);
+  tickPending();
+}
+function renderPending() {
+  const bar = $('#pendingBar');
+  bar.hidden = !PEND.length;
+  PEND_LEFT = {};
+  for (const p of PEND) PEND_LEFT[p.component] = el('b', {class: 'no-tr'});
+  bar.replaceChildren(...PEND.map(p => el('div', {class: 'card banner warn-banner'},
+    el('span', {textContent: PEND_TEXT[p.component] || p.what}), el('b', {textContent: 'Can you still reach this page?'}),
+    el('span', {textContent: 'It is reverted in'}), PEND_LEFT[p.component] || null, el('span', {textContent: 's unless you keep it.'}),
+    el('span', {class: 'spacer'}),
+    el('button', {type: 'button', textContent: 'Keep', onclick: () => endPending(p.component, 'confirm')}),
+    el('button', {type: 'button', class: 'ghost', textContent: 'Revert now', onclick: () => endPending(p.component, 'revert')}))));
+}
+function tickPending() {
+  const now = Date.now();
+  for (const p of PEND) {
+    const b = PEND_LEFT[p.component];
+    if (b) b.textContent = Math.max(0, Math.ceil((p.until - now) / 1000));
+  }
+  if (PEND.some(p => p.until < now - 1500)) loadPending().then(() => view === 'security' && loadFirewall(true));
+  if (!PEND.length && pendTick) { clearInterval(pendTick); pendTick = null; }
+}
+async function endPending(comp, action) {
+  try { const r = await api('POST', '/api/pending/' + comp + '/' + action, {});
+    if (r.problems && r.problems.length) flash(r.problems.join('; '), true); }
+  catch (e) { flash(e.message, true); }
+  await loadPending();
+  if (view === 'security') loadFirewall(true);
 }
 
 function netLabel(iface) {
@@ -9424,12 +9732,13 @@ $('#bkForm').addEventListener('submit', async e => {
     $('#bkMsg').replaceChildren('Restored. To undo, restore "' + r.safety + '".',
       ...(r.certs.length ? [' ', 'Certificates restored: ' + r.certs.join(', ') + '.'] : []), ...r.warnings.flatMap(w => [' · ', w]));
     loadBackups(); load().catch(() => {});
+    loadPending();
     if (r.firewall_pending) location.hash = '#security';
   } catch (err) { $('#bkDErr').textContent = err.message; }
 });
 
 // ---- security: firewall (edits go to a draft; Apply activates it with a 60 s keep/revert window)
-let FW = null, FWD = null, fwEditing = null, fwTick = null;
+let FW = null, FWD = null, fwEditing = null;
 async function loadFirewall(force) {
   try {
     const r = await api('GET', '/api/firewall');
@@ -9470,11 +9779,6 @@ function renderFirewall() {
     el('td', {class: 'muted', textContent: r.pos}), el('td', {textContent: r.action + (r.macro ? ' (' + r.macro + ')' : '')}),
     el('td', {textContent: r.proto || '—'}), el('td', {class: 'mono', textContent: r.dport || '—'}),
     el('td', {class: 'mono', textContent: r.source || 'anyone'}), el('td', {textContent: r.comment || ''}))));
-  const pb = $('#fwPending'); pb.hidden = !FW.pending;
-  if (FW.pending && !fwTick) {
-    let left = FW.pending; $('#fwLeft').textContent = left;
-    fwTick = setInterval(() => { left--; $('#fwLeft').textContent = Math.max(0, left); if (left <= 0) { clearInterval(fwTick); fwTick = null; loadFirewall(true); } }, 1000);
-  }
 }
 for (const [id, key, prop] of [['#fwBackend', 'backend', 'value'], ['#fwPolicy', 'policy', 'value'], ['#fwEnabled', 'enabled', 'checked'], ['#fwPing', 'allow_ping', 'checked']])
   $(id).addEventListener('change', e => { FWD[key] = e.target[prop]; renderFirewall(); });
@@ -9506,14 +9810,13 @@ $('#fwTemplate').onchange = async e => {
 };
 $('#fwApply').onclick = async () => {
   $('#fwErr').textContent = '';
-  if (!await ask('Apply the firewall changes?', 'They take effect now. Confirm within 60 s that you can still reach this page, or the previous firewall comes back.', 'Apply')) return;
+  let pv = null;
+  try { pv = await api('PUT', '/api/firewall?dry_run=1', FWD); } catch (e) { $('#fwErr').textContent = e.message; return; }
+  if (!await ask('Apply the firewall changes?', 'They take effect now. Confirm within 60 s that you can still reach this page, or the previous firewall comes back.', 'Apply', false, previewBox(pv))) return;
   try { FW = Object.assign(await api('PUT', '/api/firewall', FWD), {}); FWD = JSON.parse(JSON.stringify(FW.settings)); renderFirewall(); }
   catch (e) { $('#fwErr').textContent = e.message; }
+  loadPending();
 };
-$('#fwKeep').onclick = async () => { await api('POST', '/api/firewall/confirm', {}).catch(e => $('#fwErr').textContent = e.message);
-  clearInterval(fwTick); fwTick = null; loadFirewall(true); };
-$('#fwRevert').onclick = async () => { await api('POST', '/api/firewall/revert', {}).catch(e => $('#fwErr').textContent = e.message);
-  clearInterval(fwTick); fwTick = null; loadFirewall(true); };
 
 // ---- security: fail2ban
 let F2B = null;
