@@ -4,6 +4,22 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.17.0 - 2026-12-07
+- Changes are now transactional. Every change to rules, domains, the firewall, fail2ban, settings, WireGuard and every
+  restore goes through the same steps: check, safety backup (firewall, VPN, restore), test, apply only the parts it
+  touches, verify, save. If a step fails, the parts already applied go back to the previous config, and the error
+  also says when going back failed.
+- The generated iptables rules are tested with `iptables-restore --test` before anything is applied.
+- Keep-or-revert works for any risky change now (today: the firewall). The banner with the countdown shows on every
+  tab, the timer runs on the server, and `config.json` keeps the previous value until you click Keep, so a restart
+  or another change saved meanwhile can no longer persist an unconfirmed firewall.
+- Safety backups before firewall and VPN changes (`pre-change`, the last 20 are kept).
+- Preview: the firewall's Apply dialog lists what changes. The API answers `?dry_run=1` on these changes with the
+  differences (secrets hidden), the parts it would apply, test results and generated files, and changes nothing.
+- The log shows what changed (with `-v`: field by field, secrets hidden).
+- Fixed: changing the web UI's allowed IPs now updates the firewall's safety rule for the UI port.
+- Config, backup and nginx files are written with one atomic helper (fsync + rename).
+
 ## 1.16.0 - 2026-12-07
 - WireGuard: fixes for the tunnel lifecycle (the 2026-12-02 incident: `wg-quick up wg0` exit 2 / RTNETLINK, wg0 gone,
   wg1 not started). Root causes found in the code:

@@ -361,6 +361,21 @@ The UI runs as root, can change the host's firewall and nginx, and logs in with 
 - **Exposure check:** the Debug tab warns about risky services (rpcbind, databases, Redis, Docker API, VNC, …) listening on all interfaces, and about enterprise repositories enabled without a subscription.
 - **Hostname check:** the UI only answers to IP addresses, this host's own names, and hostnames you add (Settings, or `pve-gateway ui-host pve.example.com`). This blocks DNS-rebinding attacks.
 
+## How changes are applied
+
+Every change goes through the same steps, so a failed change leaves the host as it was:
+1. **Check:** the input is validated (overlaps, ports in use, lock-out).
+2. **Safety backup:** before firewall and VPN changes and before a restore, the current configuration is copied to Settings → Backups (`pre-change`: the last 20, `pre-restore`: the last 10).
+3. **Test:** the generated iptables rules are checked with `iptables-restore --test` before anything is applied. nginx is checked with `nginx -t` when its file is written.
+4. **Apply:** only the parts the change touches (iptables, nginx, WireGuard, firewall, fail2ban).
+5. **Verify**, then **save** `config.json` (written atomically).
+
+If a step fails, the parts already applied go back to the previous configuration and the error says what failed. If going back fails too, the error says that as well, and the Debug log has the details.
+
+**Keep or revert:** firewall changes are temporary for 60 seconds. A banner on every tab shows the countdown with **Keep** and **Revert now**. The timer runs on the server, so a closed browser or a lost connection still brings back the previous state. Until you keep the change, `config.json` holds the previous value, so a restart brings it back too.
+
+**Preview:** the firewall's Apply dialog lists what will change. In the API, add `?dry_run=1` to a change (`/api/rules`, `/api/domains`, `/api/firewall`, `/api/fail2ban`, `/api/settings`, `/api/wireguard/...`) to get the differences (secrets hidden), the parts it would apply, the test results and the generated files. Nothing is changed.
+
 ## Config: `/etc/pve-gateway/config.json`
 
 Rules are stored here too. Restart the service after editing it by hand.
@@ -407,6 +422,7 @@ Copies are kept on the host in `/etc/pve-gateway/backups` (folder 0700, files 06
 - manual backups;
 - a **daily automatic backup** (the last 7);
 - a **safety copy taken before every restore**, so a restore can always be undone.
+- a **safety copy taken before every firewall and VPN change** (the last 20).
 
 Download a copy to keep it somewhere else. That's also how you move pve-gateway to a new host: install it there, upload the file, restore.
 
