@@ -4,6 +4,20 @@ All notable changes to pve-gateway. Versions follow [semantic versioning](https:
 `VERSION` in `pve-gateway.py`. The **Update** button in Settings (and `pve-gateway update`) installs the latest version
 from GitHub and shows the entries below that are newer than the installed one.
 
+## 1.22.2 - 2026-12-08
+- Native DHCP and the DNS server: dnsmasq drops root before it reads its hosts files, so it could not read the
+  reservations and names kept in `/etc/pve-gateway/` (mode 0700): "cannot read .../dhcp/<bridge>.hosts: Permission
+  denied", "failed to load names from .../dns-server/hosts". DHCP then handed out pool addresses to reserved clients.
+  Their files now live in `/etc/pvegw-dnsmasq/` (root-owned, 0755 / 0644, nothing secret). `/etc/pve-gateway` stays
+  0700 for keys, the password hash and backups. Existing configs move there by themselves on the first start after
+  the update. The instances run as an explicit user (`user=dnsmasq`).
+- Every start and reload is verified: the hosts file must be readable as that user (`runuser`), and dnsmasq must log
+  that it loaded it. DHCP that did not load its reservations is stopped instead of serving without them, also at boot
+  (`ExecStartPre` check). Debug has a check per instance and lists the files with their modes; the watchdog re-applies
+  an instance that failed to load its files.
+- `dev/test_dnsmasq_privdrop.py`: a regression test with the real dnsmasq and real privilege dropping, for a Linux
+  test host. New mock scenario `dnsmasq-perms`.
+
 ## 1.22.1 - 2026-12-07
 - WireGuard: tunnels that version 1.15 and older lost from the list (a service restart dropped a running tunnel from
   the config while its interface kept running) are shown on the VPN tab and in Debug, and **Adopt** takes them back:

@@ -125,6 +125,7 @@ if [ "$ACTION" = uninstall ]; then
     systemctl disable --now pvegw-dns 2>/dev/null || true   # DNS server for guests
     rm -f /etc/systemd/system/pvegw-dns.service
     rm -f /etc/systemd/system/pvegw-dhcp@.service /etc/systemd/system/multi-user.target.wants/pvegw-dhcp@*.service
+    rm -rf /etc/pvegw-dnsmasq   # generated dnsmasq configs and hosts files (regenerated from /etc/pve-gateway)
     systemctl daemon-reload
     echo "uninstalled (config left in /etc/pve-gateway)"
     exit 0

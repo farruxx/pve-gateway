@@ -248,6 +248,7 @@ To break the host on purpose, run a scenario. They're also available as buttons 
 | `net-drift` | a network reload drops the bridge addresses pve-gateway added (the watchdog adds them back) |
 | `no-ifupdown2` | classic ifupdown instead of ifupdown2 (bridge addresses are not written to interfaces.d) |
 | `dns-port-busy` | another DNS server (named) listens on port 53 on all addresses (the DNS server refuses to start) |
+| `dnsmasq-perms` | `chmod 700 /etc/pvegw-dnsmasq`, then dnsmasq reloads and can no longer read its hosts files (Debug fails, the watchdog repairs it) |
 | `nat-foreign-overlap` | adds an SDN-style SNAT for `10.20.30.0/24` out of `vmbr0` (warning next to a NAT rule for that network) |
 | `traffic` | sends a burst of hits to the counters |
 | `nginx-stopped` | stops nginx, so domain tests fail |
@@ -335,7 +336,7 @@ The **Network** tab can add extra IPv4 addresses to existing bridges - a second 
 
 ## Native DHCP
 
-The **Network** tab can run DHCP for guests on an ordinary Linux bridge (`vmbr1`, ...), without SDN. pve-gateway runs one dnsmasq per bridge as `pvegw-dhcp@<bridge>`: DHCP only (`port=0`, no DNS), bound to that bridge, with its config in `/etc/pve-gateway/dhcp/<bridge>.conf` and its leases in `/var/lib/pve-gateway/dhcp/<bridge>.leases`. It doesn't touch Proxmox SDN's `dnsmasq@<zone>` instances or `dnsmasq.service`. dnsmasq itself comes from apt (**Install dnsmasq** on the tab turns its default service off).
+The **Network** tab can run DHCP for guests on an ordinary Linux bridge (`vmbr1`, ...), without SDN. pve-gateway runs one dnsmasq per bridge as `pvegw-dhcp@<bridge>`: DHCP only (`port=0`, no DNS), bound to that bridge, with its config in `/etc/pvegw-dnsmasq/dhcp/<bridge>.conf` and its leases in `/var/lib/pve-gateway/dhcp/<bridge>.leases`. It doesn't touch Proxmox SDN's `dnsmasq@<zone>` instances or `dnsmasq.service`. dnsmasq itself comes from apt (**Install dnsmasq** on the tab turns its default service off).
 
 - **Settings per bridge:** the range, excluded addresses, the gateway (default: the bridge's address), DNS servers (default: the host's), lease time, a domain, and *only guests with a reservation get an address*.
 - **Checks before starting:** the bridge has an IPv4 address; the range is inside its subnet and leaves out the network, broadcast, gateway and bridge addresses; nothing else on this host listens on UDP 67; the bridge is not the WAN interface (unless you allow it) and not an SDN VNet with DHCP. The generated config is checked with `dnsmasq --test` first.
@@ -344,6 +345,7 @@ The **Network** tab can run DHCP for guests on an ordinary Linux bridge (`vmbr1`
 - **Other DHCP servers:** a router VM or the provider's box on the same network would hand out addresses too. **Check for other DHCP servers** sends one DHCP request on the bridge (only when you click it) and lists every server that answers.
 - **Import / export:** **Import…** reads reservations from another DHCP server: CSV (with an IP and a MAC column), JSON, XML (also Kerio Control's config export) or dnsmasq (lease file, `dhcp-host=` lines). The preview marks every row *add*, *update*, *unchanged*, *conflict* or *skip* and says why (bad IP or MAC, outside the subnet, the gateway or bridge address, a duplicate in the file, an IP reserved for another MAC, an expired entry, a dynamic lease). Options: only active entries, keep existing reservations, turn leases into reservations. Only the rows you select are imported, after a safety backup; importing the same file again changes nothing. XML is read by pve-gateway's own small parser, which refuses DOCTYPE, entities and processing instructions, so a file can't make it load anything. **Export…** downloads the reservations (optionally with leases) as CSV, JSON or `dhcp-host=` lines.
 - The host firewall lets DHCP requests in on these bridges. Debug shows each instance's health, config, leases and journal.
+- **Permissions:** dnsmasq drops root (to the `dnsmasq` user) before it reads reservations and names, so the files of both the DHCP and the DNS instances live in `/etc/pvegw-dnsmasq/` (root-owned, directories `0755`, files `0644`, nothing secret), not in `/etc/pve-gateway/` (`0700`: keys, password hash, backups). Each start and reload is checked: the file must be readable as that user, and dnsmasq must log that it loaded it. Otherwise DHCP is stopped rather than handing out pool addresses to reserved clients. Debug shows the result and every file's mode; the watchdog re-applies an instance that lost its files.
 
 ## DNS server
 

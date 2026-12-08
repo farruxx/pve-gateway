@@ -58,6 +58,7 @@ SCENARIOS = {
     "net-drift": "a network reload (ifreload -a) drops the addresses pve-gateway added to bridges (the watchdog adds them back)",
     "no-ifupdown2": "the host has classic ifupdown instead of ifupdown2 (interfaces.d is not used for bridge addresses)",
     "dns-port-busy": "another DNS server (named) listens on port 53 on all addresses",
+    "dnsmasq-perms": "chmod 700 /etc/pvegw-dnsmasq, then dnsmasq reloads: it can no longer read its hosts files after dropping root (the watchdog repairs it)",
     "nat-foreign-overlap": "add an SDN-style SNAT for 10.20.30.0/24 out of vmbr0 to POSTROUTING (the sample host already masquerades 10.10.10.0/24 there)",
     "traffic": "simulate a burst of incoming connections on all rules",
     "nginx-stopped": "stop nginx (domains stop answering)",
@@ -501,6 +502,15 @@ server {
                 st["no_ifupdown2"] = True
             elif name == "dns-port-busy":
                 st["dns_busy"] = True
+            elif name == "dnsmasq-perms":
+                d = self.path_for("/etc/pvegw-dnsmasq")
+                if os.path.isdir(d):
+                    os.chmod(d, 0o700)
+                for b, u in st.get("dhcp", {}).get("units", {}).items():
+                    if u.get("active"):
+                        self._dhcp_loaded(st, b, self._dhcp_conf(b)[1])
+                if st.get("dns", {}).get("active"):
+                    self._dns_loaded(st, self._dns_conf())
             elif name == "nat-foreign-overlap":
                 nat["POSTROUTING"].append("-s 10.20.30.0/24 -o vmbr0 -j SNAT --to-source 192.168.1.50")
             elif name == "traffic":
@@ -1597,20 +1607,63 @@ server {
             return 0, "dnsmasq: syntax check OK.", False
         return 0, "Dnsmasq version 2.90  Copyright (c) 2000-2024 Simon Kelley", False
 
+    # ------------------------------------------------------------------ dnsmasq after dropping root
+    def _fs(self, p):
+        """A path from a unit / dnsmasq conf -> the file here: /etc/... maps into mock-fs, <config dir>/... stays."""
+        return p if p.startswith(os.path.dirname(self.root)) else self.path_for(p)
+
+    def _svc_read(self, path):
+        """Can dnsmasq's user (not root, not the owner) read <path>? Like the kernel: x on every directory below the
+        config dir (stands in for /), r on the file - the bug of 1.22.1: <config dir>/dhcp was 0700."""
+        fp, base = self._fs(path), os.path.dirname(self.root)
+        if not os.path.exists(fp):
+            return "No such file or directory"
+        d = os.path.dirname(fp)
+        while d.startswith(base + os.sep):
+            if not os.stat(d).st_mode & 0o001:
+                return "Permission denied"
+            d = os.path.dirname(d)
+        return None if os.stat(fp).st_mode & 0o004 else "Permission denied"
+
+    def c_runuser(self, st, a, data):
+        if a[:1] != ["-u"] or a[2:6] != ["--", "head", "-c", "0"]:
+            return 1, "(mock) unsupported runuser call", False
+        err = self._svc_read(a[6])
+        return (0, "", False) if not err else (1, "head: cannot open '%s' for reading: %s" % (a[6], err), False)
+
+    def _prestart(self, unit_text, inst=""):
+        """The unit's ExecStartPre runuser check (units of 1.22.1 and older have none)."""
+        m = re.search(r"ExecStartPre=\S*runuser -u \S+ -- \S*head -c 0 (\S+)", unit_text)
+        if not m:
+            return None
+        path = m.group(1).replace("%i", inst)
+        err = self._svc_read(path)
+        return "head: cannot open '%s' for reading: %s" % (path, err) if err else None
+
+    def _dhcp_loaded(self, st, bridge, conf):
+        """dnsmasq (re)reads its dhcp-hostsfile after dropping root: log it like dnsmasq does."""
+        j = st.setdefault("dhcp", {}).setdefault("journal", {})
+        for hp in [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("dhcp-hostsfile=")]:
+            err = self._svc_read(hp)
+            line = "dnsmasq-dhcp: read %s" % hp if not err else "dnsmasq: cannot read %s: %s" % (hp, err)
+            j[bridge] = "\n".join((j.get(bridge, "").splitlines() + [line])[-40:])
+
     # ------------------------------------------------------------------ native DHCP (pvegw-dhcp@<bridge>)
+    def _dhcp_unit_text(self):
+        p = self.path_for("/etc/systemd/system/pvegw-dhcp@.service")
+        return open(p).read() if os.path.exists(p) else ""
+
     def _dhcp_conf(self, bridge):
-        unit = open(self.path_for("/etc/systemd/system/pvegw-dhcp@.service")).read() \
-            if os.path.exists(self.path_for("/etc/systemd/system/pvegw-dhcp@.service")) else ""
-        m = re.search(r"dnsmasq -k -C (\S+)", unit)
+        m = re.search(r"dnsmasq -k -C (\S+)", self._dhcp_unit_text())
         path = m.group(1).replace("%i", bridge) if m else ""
-        return path, (open(path).read() if path and os.path.exists(path) else "")
+        return path, (open(self._fs(path)).read() if path and os.path.exists(self._fs(path)) else "")
 
     def _dhcp_leases(self, st, bridge, conf):
         """Running guests on the bridge (and one phone) get leases; reservations win, known-only skips the rest."""
         opt = lambda k: [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith(k + "=")]
         hosts = {}
         for hp in opt("dhcp-hostsfile"):
-            for line in open(hp).read().splitlines() if os.path.exists(hp) else []:
+            for line in open(self._fs(hp)).read().splitlines() if not self._svc_read(hp) else []:
                 f = line.split(",")
                 hosts[f[0]] = (f[1], f[2] if len(f) > 2 else "")
         lf = self.path_for(opt("dhcp-leasefile")[0])
@@ -1662,6 +1715,7 @@ server {
         if verb == "reload":
             if not u["active"]:
                 return 1, "Job for %s failed: the unit is not active." % a[-1], False
+            self._dhcp_loaded(st, bridge, self._dhcp_conf(bridge)[1])
             self._dhcp_leases(st, bridge, self._dhcp_conf(bridge)[1])
             return 0, "", True
         if verb in ("start", "restart"):
@@ -1669,6 +1723,11 @@ server {
             if not conf:
                 u.update(active=False, failed=True)
                 d.setdefault("journal", {})[bridge] = "dnsmasq: cannot read %s: No such file or directory" % path
+                return 1, "Job for %s failed because the control process exited with error code." % a[-1], True
+            pre = self._prestart(self._dhcp_unit_text(), bridge)
+            if pre:
+                u.update(active=False, failed=True)
+                d.setdefault("journal", {})[bridge] = pre + "\n%s.service: Control process exited, code=exited, status=1/FAILURE" % a[-1]
                 return 1, "Job for %s failed because the control process exited with error code." % a[-1], True
             if d.get("port_busy"):
                 u.update(active=False, failed=True)
@@ -1678,6 +1737,7 @@ server {
             u.update(active=True, failed=False)
             d.setdefault("journal", {})[bridge] = "dnsmasq: started, version 2.90 DNS disabled\ndnsmasq-dhcp: DHCP, IP range %s" % (
                 ", ".join(l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("dhcp-range=")))
+            self._dhcp_loaded(st, bridge, conf)
             self._dhcp_leases(st, bridge, conf)
             return 0, "", True
         return 1, "(mock) unsupported systemctl call", False
@@ -1726,11 +1786,16 @@ server {
             d["active"] = False
             return 0, "", True
         if verb == "reload":
-            return (0, "", False) if d.get("active") else (1, "Job for pvegw-dns.service failed: the unit is not active.", False)
+            if not d.get("active"):
+                return 1, "Job for pvegw-dns.service failed: the unit is not active.", False
+            self._dns_loaded(st, self._dns_conf())
+            return 0, "", True
         if verb in ("start", "restart"):
-            unit = self.path_for("/etc/systemd/system/pvegw-dns.service")
-            m = re.search(r"dnsmasq -k -C (\S+)", open(unit).read() if os.path.exists(unit) else "")
-            conf = open(m.group(1)).read() if m and os.path.exists(m.group(1)) else ""
+            conf = self._dns_conf()
+            pre = self._prestart(self._dns_unit_text()) if conf else None
+            if pre:
+                d.update(active=False, failed=True, journal=pre + "\npvegw-dns.service: Control process exited, code=exited, status=1/FAILURE")
+                return 1, "Job for pvegw-dns.service failed because the control process exited with error code.", True
             if not conf or st.get("dns_busy"):
                 d.update(active=False, failed=True, journal="dnsmasq: failed to create listening socket for port 53: Address already in use"
                          if conf else "dnsmasq: cannot read the config file")
@@ -1740,8 +1805,26 @@ server {
                      journal="dnsmasq: started, version 2.90 cachesize %s\ndnsmasq: using nameserver %s" % (
                          next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("cache-size=")), "150"),
                          ", ".join(l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("server="))))
+            self._dns_loaded(st, conf)
             return 0, "", True
         return 1, "(mock) unsupported systemctl call", False
+
+    def _dns_unit_text(self):
+        p = self.path_for("/etc/systemd/system/pvegw-dns.service")
+        return open(p).read() if os.path.exists(p) else ""
+
+    def _dns_conf(self):
+        m = re.search(r"dnsmasq -k -C (\S+)", self._dns_unit_text())
+        return open(self._fs(m.group(1))).read() if m and os.path.exists(self._fs(m.group(1))) else ""
+
+    def _dns_loaded(self, st, conf):
+        d = st.setdefault("dns", {})
+        for hp in [l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("addn-hosts=")]:
+            err = self._svc_read(hp)
+            line = "dnsmasq: read %s - %d names" % (hp, len(open(self._fs(hp)).read().splitlines())) if not err else \
+                "dnsmasq: failed to load names from %s: %s" % (hp, err)
+            d["journal"] = "\n".join((d.get("journal", "").splitlines() + [line])[-40:])
+        d["names_ok"] = all(not self._svc_read(l.split("=", 1)[1]) for l in conf.splitlines() if l.startswith("addn-hosts="))
 
     def dns_query(self, server, name, qtype=1):
         """Our pvegw-dns: local names from its hosts file, everything else 'from upstream'."""
@@ -1750,12 +1833,11 @@ server {
         d = st.get("dns", {})
         if not d.get("active") or server not in d.get("listen", []):
             raise OSError("timed out")
-        unit = open(self.path_for("/etc/systemd/system/pvegw-dns.service")).read()
-        conf = open(re.search(r"dnsmasq -k -C (\S+)", unit).group(1)).read()
+        conf = self._dns_conf()
         hosts = next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("addn-hosts=")), "")
         domain = next((l.split("=", 1)[1] for l in conf.splitlines() if l.startswith("domain=")), "")
         names = {}
-        for line in open(hosts).read().splitlines() if hosts and os.path.exists(hosts) else []:
+        for line in open(self._fs(hosts)).read().splitlines() if hosts and d.get("names_ok", True) else []:
             f = line.split()
             if len(f) >= 2:
                 for n in (f[1], f[1] + "." + domain if domain and "." not in f[1] else None):
