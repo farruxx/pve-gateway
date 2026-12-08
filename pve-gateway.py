@@ -30,6 +30,7 @@ import io
 import ipaddress
 import json
 import os
+import pwd
 import random
 import re
 import secrets
@@ -52,7 +53,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.22.1"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
+VERSION = "1.22.2"  # semantic version; bump it (and CHANGELOG.md) with every user-visible change
 REPO_URL = "https://github.com/farruxx/pve-gateway"
 REPO_RAW = "https://raw.githubusercontent.com/farruxx/pve-gateway"
 CONF_DIR = os.environ.get("PVE_GATEWAY_DIR") or "/etc/pve-gateway"
@@ -790,6 +791,8 @@ def watchdog():
             wg_recover_tick()
             if tick % 10 == 5 and not DRY_RUN:
                 bridge_ips_repair()
+            if tick % 10 == 7 and not DRY_RUN:
+                dnsmasq_guard()
             fw = STATE["cfg"]["firewall"]
             if not DRY_RUN and fw["enabled"] and fw["backend"] == "custom" and \
                     run(["iptables", "-C", "INPUT", "-j", CH_IN], check_only=True)[0] != 0:
@@ -2644,19 +2647,20 @@ def sections():
         {"title": "Config " + conf_file(), "text": json.dumps(safe_cfg, indent=2)},
         {"title": "wg show (keys hidden)", "text": re.sub(r"(private key|preshared key): \S+", r"\1: (hidden)",
                                                            sh(["wg", "show"])[1]) if cfg["wireguard"]["tunnels"] else "(no tunnels)"},
-    ] + ([{"title": "DNS server: %s" % dns_conf_path(), "text": _read(dns_conf_path()) or "(not written)"},
-          {"title": "DNS server: names (%s)" % dns_hosts_path(), "text": _read(dns_hosts_path()) or "(none)"},
+    ] + ([{"title": "DNS server: %s" % dns_conf_path(), "text": _read(host_path(dns_conf_path())) or "(not written)"},
+          {"title": "DNS server: names (%s)" % dns_hosts_path(), "text": _read(host_path(dns_hosts_path())) or "(none)"},
           {"title": "DNS server: journalctl -u %s" % DNS_UNIT, "text": dns_journal(40) or "(empty)"},
           {"title": "Port 53 (DNS servers on this host)", "text": sh(["ss", "-Hlntup", "sport", "=", ":53"])[1]}]
          if cfg["dns"]["enabled"] else []) + ([{"title": "Bridge addresses: %s" % BRIDGE_IPS_FILE, "text": _read(host_path(BRIDGE_IPS_FILE)) or "(not written)"}]
          + [{"title": "ifquery %s" % br, "text": sh(["ifquery", br])[1]} for br in sorted({b["bridge"] for b in cfg["bridge_ips"]})]
          if cfg["bridge_ips"] else []) + [x for n in cfg["dhcp"]["networks"] for x in (
-        {"title": "DHCP %s: %s" % (n["bridge"], dhcp_conf_path(n["bridge"])), "text": _read(dhcp_conf_path(n["bridge"])) or "(not written)"},
+        {"title": "DHCP %s: %s" % (n["bridge"], dhcp_conf_path(n["bridge"])), "text": _read(host_path(dhcp_conf_path(n["bridge"]))) or "(not written)"},
         {"title": "DHCP %s: reservations and leases" % n["bridge"], "text": "# %s\n%s\n# %s\n%s" % (
-            dhcp_hosts_path(n["bridge"]), _read(dhcp_hosts_path(n["bridge"])) or "(none)", dhcp_lease_path(n["bridge"]),
+            dhcp_hosts_path(n["bridge"]), _read(host_path(dhcp_hosts_path(n["bridge"]))) or "(none)", dhcp_lease_path(n["bridge"]),
             _read(host_path(dhcp_lease_path(n["bridge"]))) or "(none)")},
         {"title": "DHCP %s: journalctl -u %s" % (n["bridge"], dhcp_unit(n["bridge"])), "text": dhcp_journal(n["bridge"], 40) or "(empty)"},
-    )] + ([{"title": "UDP port 67 (DHCP servers on this host)", "text": sh(["ss", "-Hlunp", "sport", "=", ":67"])[1]}]
+    )] + ([{"title": "dnsmasq files (as user %s)" % dnsmasq_user(), "text": dnsmasq_perm_report()}]
+          if cfg["dhcp"]["networks"] or cfg["dns"]["enabled"] else []) + ([{"title": "UDP port 67 (DHCP servers on this host)", "text": sh(["ss", "-Hlunp", "sport", "=", ":67"])[1]}]
           if cfg["dhcp"]["networks"] else []) + [
         {"title": "Proxmox SDN (zones, VNets, subnets, IPAM, DNS plugins without keys)",
          "text": json.dumps(sdn_state(fresh=True), indent=1)},
@@ -4770,7 +4774,7 @@ def sdn_info():
 
 # --------------------------------------------------------------------------- dhcp (native, per bridge)
 # DHCP for guests on an ordinary Linux bridge, without SDN: one dnsmasq per bridge (systemd pvegw-dhcp@<bridge>),
-# DHCP only (port=0: no DNS), bound to that bridge. Its config and reservations live in <config dir>/dhcp/, its
+# DHCP only (port=0: no DNS), bound to that bridge. Its config and reservations live in DNSMASQ_DIR/dhcp/, its
 # leases in /var/lib/pve-gateway/dhcp/. The names never clash with Proxmox SDN's dnsmasq@<zone> or dnsmasq.service.
 # Changing only reservations rewrites the hosts file and reloads the instance (SIGHUP) - no restart.
 
@@ -4781,10 +4785,136 @@ MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
 DHCP_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 LEASE_RE = re.compile(r"^(?:infinite|\d{1,6}[mhd])$")
 DHCP_SEEN_DAYS = 30
+# dnsmasq drops root (user=) before it reads its hosts files - at start and on every reload (SIGHUP) - so it can't
+# reach <config dir> (0700: keys, password hash, backups). Both instances (DHCP, DNS) keep their files here instead:
+# root-owned 0755 directories and 0644 files with nothing secret (MACs, IPs and names the guests see anyway).
+DNSMASQ_DIR = "/etc/pvegw-dnsmasq"
 
 
 def host_path(p):
     return MOCK.path_for(p) if MOCK else p
+
+
+def dnsmasq_user():
+    """The user our dnsmasq instances run as (set with user=, so checks test the same uid). Debian's dnsmasq-base
+    creates 'dnsmasq'; dnsmasq's own default is 'nobody'."""
+    if MOCK:
+        return "dnsmasq"
+    try:
+        pwd.getpwnam("dnsmasq")
+        return "dnsmasq"
+    except KeyError:
+        return "nobody"
+
+
+def dnsmasq_dir(sub):
+    """Create DNSMASQ_DIR/<sub> and (re)set 0755 on both levels on every apply - whatever the umask, an admin or a
+    restore did - so the service user can always traverse them."""
+    for p in (DNSMASQ_DIR, os.path.join(DNSMASQ_DIR, sub)):
+        hp = host_path(p)
+        os.makedirs(hp, mode=0o755, exist_ok=True)
+        if os.stat(hp).st_mode & 0o7777 != 0o755:
+            os.chmod(hp, 0o755)
+
+
+def dnsmasq_read_error(path):
+    """None if dnsmasq's service user can read <path>, else why not. Runs as that uid (runuser), so every parent
+    directory, ACLs and mount options count - not a guess from mode bits."""
+    rc, out = sh(["runuser", "-u", dnsmasq_user(), "--", "head", "-c", "0", path])
+    return None if rc == 0 else (out.strip().splitlines() or ["exit %d" % rc])[-1]
+
+
+def dnsmasq_load_state(unit, path, since=None):
+    """What dnsmasq last logged about loading <path>: ("ok"|"fail", line), or (None, "") if nothing (yet). An
+    active unit or a passing dnsmasq --test proves nothing: dnsmasq keeps serving without a file it can't read."""
+    cmd = ["journalctl", "-u", unit, "--no-pager", "-o", "cat"] + (["--since", "@%d" % since] if since else [])
+    rc, out = sh(cmd + ["--grep", re.escape(path), "-n", "50"])  # a busy DHCP server logs far more than this
+    if rc != 0 and "pattern" in out.lower():  # journalctl built without PCRE2
+        rc, out = sh(cmd + ["-n", "3000"])
+    for line in reversed(out.splitlines()):
+        if path not in line:
+            continue
+        if re.search(r"cannot read|failed to load|Permission denied|No such file", line):
+            return "fail", line.strip()
+        if re.search(r"\bread %s\b" % re.escape(path), line):
+            return "ok", line.strip()
+    return None, ""
+
+
+def dnsmasq_wait_load(unit, path, since, timeout=4.0):
+    """After a start / reload: wait for dnsmasq to report loading <path>."""
+    end = time.time() + timeout
+    while True:
+        st, line = dnsmasq_load_state(unit, path, since)
+        if st or time.time() > end:
+            return st, line
+        time.sleep(0.3)
+
+
+def dnsmasq_file_check(add, name, unit, path):
+    """Health check: can the service user read <path>, and did dnsmasq say it loaded it?"""
+    user, err = dnsmasq_user(), dnsmasq_read_error(path)
+    ls, line = dnsmasq_load_state(unit, path)
+    if err:
+        add(name, "fail", "dnsmasq (user %s) can't read %s: %s - restart pve-gateway to repair the permissions" % (user, path, err))
+    elif ls == "fail":
+        add(name, "fail", "dnsmasq did not load %s: %s - restart pve-gateway to re-apply it" % (path, line))
+    elif ls is None:
+        add(name, "warn", "dnsmasq has not logged loading %s - restart pve-gateway to be sure it is in use" % path)
+    else:
+        add(name, "ok", "dnsmasq (user %s) loaded %s" % (user, path))
+
+
+def dnsmasq_guard():
+    """Watchdog: an instance that failed to load its hosts file (permissions changed, a reload went wrong) is
+    re-applied; DHCP that still can't load its reservations is stopped rather than serving without them."""
+    cfg = STATE["cfg"]
+    bad = [n["bridge"] for n in cfg["dhcp"]["networks"] if n["enabled"] and dhcp_unit_state(n["bridge"]) == "active"
+           and dnsmasq_load_state(dhcp_unit(n["bridge"]), dhcp_hosts_path(n["bridge"]))[0] == "fail"]
+    dns_bad = cfg["dns"]["enabled"] and dns_unit_state() == "active" and \
+        dnsmasq_load_state(DNS_UNIT, dns_hosts_path())[0] == "fail"
+    with LOCK:
+        if bad:
+            log("DHCP on %s: dnsmasq did not load its reservations - re-applying" % ", ".join(bad), "warn")
+            err = apply_dhcp(STATE["cfg"], STATE["cfg"], "system", "watchdog")
+            if err:
+                log(err, "error")
+        if dns_bad:
+            log("DNS server: dnsmasq did not load its local names - re-applying", "warn")
+            err = apply_dns(STATE["cfg"], STATE["cfg"], "system", "watchdog")
+            if err:
+                log(err, "error")
+
+
+def dnsmasq_perm_report():
+    """Debug: mode, owner and 'readable by the service user' of everything in DNSMASQ_DIR."""
+    out = []
+    for root, dirs, files in os.walk(host_path(DNSMASQ_DIR)):
+        dirs.sort()
+        real = DNSMASQ_DIR + root[len(host_path(DNSMASQ_DIR)):]
+        for name, isdir in [("", True)] + [(f, False) for f in sorted(files)]:
+            st = os.stat(os.path.join(root, name) if name else root)
+            try:
+                owner = pwd.getpwuid(st.st_uid).pw_name
+            except KeyError:
+                owner = str(st.st_uid)
+            p = os.path.join(real, name) if name else real
+            out.append("%s %04o %-8s %s%s" % ("d" if isdir else "-", st.st_mode & 0o7777, owner, p,
+                                             "" if isdir else "  " + (dnsmasq_read_error(p) or "readable")))
+    return "\n".join(out) or "(%s does not exist yet)" % DNSMASQ_DIR
+
+
+def dnsmasq_legacy_cleanup(*names):
+    """Remove files 1.22.1 and older kept in <config dir> (unreadable for dnsmasq) once the new ones work."""
+    for n in names:
+        p = os.path.join(CONF_DIR, n)
+        if os.path.exists(p):
+            os.remove(p)
+            log("removed the old %s (moved to %s)" % (p, DNSMASQ_DIR))
+            try:
+                os.rmdir(os.path.dirname(p))  # only if empty (dhcp/ keeps the seen-leases history)
+            except OSError:
+                pass
 
 
 def dhcp_unit(bridge):
@@ -4792,11 +4922,11 @@ def dhcp_unit(bridge):
 
 
 def dhcp_conf_path(bridge):
-    return os.path.join(CONF_DIR, "dhcp", bridge + ".conf")
+    return os.path.join(DNSMASQ_DIR, "dhcp", bridge + ".conf")
 
 
 def dhcp_hosts_path(bridge):
-    return os.path.join(CONF_DIR, "dhcp", bridge + ".hosts")
+    return os.path.join(DNSMASQ_DIR, "dhcp", bridge + ".hosts")
 
 
 def dhcp_lease_path(bridge):
@@ -4813,6 +4943,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/usr/sbin/dnsmasq --test -C %s/dhcp/%%i.conf
+# dnsmasq reads the reservations after dropping root: don't start (and hand out wrong addresses) if it can't
+ExecStartPre=/sbin/runuser -u %s -- /usr/bin/head -c 0 %s/dhcp/%%i.hosts
 ExecStart=/usr/sbin/dnsmasq -k -C %s/dhcp/%%i.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -4820,7 +4952,7 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-""" % (CONF_DIR, CONF_DIR)
+""" % (DNSMASQ_DIR, dnsmasq_user(), DNSMASQ_DIR, DNSMASQ_DIR)
 
 
 def _ip(v, what):
@@ -5023,7 +5155,7 @@ def validate_dhcp_net(data, others, cfg, nid=None, checks=True, reservations=Non
 def build_dnsmasq(n, hosts_path=None):
     lines = [DHCP_MARK + n["id"], "# Generated by pve-gateway %s - managed on the Network tab; changes here are overwritten."
              % VERSION, "port=0", "interface=%s" % n["bridge"], "bind-interfaces", "except-interface=lo",
-             "no-resolv", "no-hosts", "dhcp-authoritative"]
+             "no-resolv", "no-hosts", "dhcp-authoritative", "user=%s" % dnsmasq_user()]
     mask = str(ipaddress.IPv4Network(n["subnet"]).netmask)
     for a, b in dhcp_ranges(n):
         lines.append("dhcp-range=%s,%s,%s,%s" % (a, b, mask, n["lease_time"]))
@@ -5143,23 +5275,39 @@ def apply_dhcp(new, old=None, user="system", what="config change"):
         os.makedirs(host_path(DHCP_LEASE_DIR), mode=0o755, exist_ok=True)
     gone = [b for b in set(ob) | set(nb) if b not in on]
     if old is None:  # startup: also stop instances whose bridge was removed from the config while we were down
-        d = os.path.join(CONF_DIR, "dhcp")
-        gone += [f[:-5] for f in (os.listdir(d) if os.path.isdir(d) else []) if f.endswith(".conf") and f[:-5] not in on]
+        for d in (host_path(os.path.join(DNSMASQ_DIR, "dhcp")), os.path.join(CONF_DIR, "dhcp")):  # + 1.22.1 and older
+            gone += [f[:-5] for f in (os.listdir(d) if os.path.isdir(d) else []) if f.endswith(".conf") and f[:-5] not in on]
     for b in sorted(set(gone)):
-        if os.path.exists(dhcp_conf_path(b)) or dhcp_unit_state(b) in ("active", "failed"):
+        if os.path.exists(host_path(dhcp_conf_path(b))) or os.path.exists(os.path.join(CONF_DIR, "dhcp", b + ".conf")) \
+                or dhcp_unit_state(b) in ("active", "failed"):
             run(["systemctl", "disable", "--now", dhcp_unit(b)])
-            for p in (dhcp_conf_path(b), dhcp_hosts_path(b)):
+            for p in (host_path(dhcp_conf_path(b)), host_path(dhcp_hosts_path(b))):
                 if os.path.exists(p):
                     os.remove(p)
+            dnsmasq_legacy_cleanup("dhcp/%s.conf" % b, "dhcp/%s.hosts" % b)
             log("%s: stopped DHCP on %s (%s); its lease file is kept" % (user, b, what))
+    if on:
+        dnsmasq_dir("dhcp")
     for b, n in sorted(on.items()):
         conf, hosts = build_dnsmasq(n), build_hosts(n)
-        cur_conf, cur_hosts = _read(dhcp_conf_path(b)), _read(dhcp_hosts_path(b))
+        cp, hp = dhcp_conf_path(b), dhcp_hosts_path(b)
+        cur_conf, cur_hosts = _read(host_path(cp)), _read(host_path(hp))
         state = dhcp_unit_state(b)
-        if conf == cur_conf and hosts == cur_hosts and state == "active":
+        failed = state == "active" and dnsmasq_load_state(dhcp_unit(b), hp)[0] == "fail"
+        if conf == cur_conf and hosts == cur_hosts and state == "active" and not failed:
             continue
-        atomic_write(dhcp_hosts_path(b), hosts, 0o644, 0o700)
-        atomic_write(dhcp_conf_path(b), conf, 0o644, 0o700)
+        atomic_write(host_path(hp), hosts, 0o644, 0o755)
+        atomic_write(host_path(cp), conf, 0o644, 0o755)
+        err = dnsmasq_read_error(hp)
+        if err:  # don't (re)load: a running instance keeps the reservations it has - unless it has none loaded
+            if failed:
+                run(["systemctl", "stop", dhcp_unit(b)])
+                errs.append("DHCP on %s was stopped: dnsmasq did not load its reservations (%s)" % (b, err))
+                continue
+            errs.append("DHCP on %s: dnsmasq (user %s) can't read its reservations: %s - see Debug > checks" % (
+                b, dnsmasq_user(), err))
+            continue
+        t0 = time.time()
         if conf == cur_conf and state == "active":
             rc, out = run(["systemctl", "reload", dhcp_unit(b)])
             action = "reloaded reservations"
@@ -5175,6 +5323,14 @@ def apply_dhcp(new, old=None, user="system", what="config change"):
             errs.append("DHCP on %s did not start (%s): %s" % (b, why, j.splitlines()[-1]) if j else
                         "DHCP on %s did not start (%s)" % (b, why))
             continue
+        ls, line = dnsmasq_wait_load(dhcp_unit(b), hp, t0)
+        if ls == "fail":  # never serve without the reservations: clients would get pool addresses instead
+            run(["systemctl", "stop", dhcp_unit(b)])
+            errs.append("DHCP on %s was stopped: dnsmasq did not load its reservations (%s)" % (b, line))
+            continue
+        if ls is None:
+            log("DHCP on %s: dnsmasq has not logged loading %s yet" % (b, hp), "debug")
+        dnsmasq_legacy_cleanup("dhcp/%s.conf" % b, "dhcp/%s.hosts" % b)
         log("%s: DHCP on %s %s (%s)" % (user, b, action, what))
     return "; ".join(errs) or None
 
@@ -5326,6 +5482,8 @@ def dhcp_checks(add, cfg):
                 "%s-%s, %d of %d addresses leased, %d reservation(s) - the pool is almost full, make the range larger" if full
                 else "%s-%s, %d of %d addresses leased, %d reservation(s)") % (
                 n["start"], n["end"], s["used"], s["pool"], len(n["reservations"])))
+        if s["state"] == "active":
+            dnsmasq_file_check(add, name + ": reservations", dhcp_unit(n["bridge"]), dhcp_hosts_path(n["bridge"]))
         for msg in dhcp_port_conflicts(n["bridge"]):
             add(name + ": other DHCP server", "fail", msg)
         if not n["dns"]:
@@ -5943,11 +6101,11 @@ DNS_MARK = "# pve-gateway managed DNS"
 
 
 def dns_conf_path():
-    return os.path.join(CONF_DIR, "dns-server", "dnsmasq.conf")
+    return os.path.join(DNSMASQ_DIR, "dns", "dnsmasq.conf")
 
 
 def dns_hosts_path():
-    return os.path.join(CONF_DIR, "dns-server", "hosts")
+    return os.path.join(DNSMASQ_DIR, "dns", "hosts")
 
 
 def dns_unit_text():
@@ -5960,6 +6118,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/usr/sbin/dnsmasq --test -C %s
+# dnsmasq reads the names after dropping root: fail loudly instead of answering without them
+ExecStartPre=/sbin/runuser -u %s -- /usr/bin/head -c 0 %s
 ExecStart=/usr/sbin/dnsmasq -k -C %s
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -5967,7 +6127,7 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-""" % (dns_conf_path(), dns_conf_path())
+""" % (dns_conf_path(), dnsmasq_user(), dns_hosts_path(), dns_conf_path())
 
 
 def _dns_server(v, what):
@@ -6086,7 +6246,8 @@ def build_dns(cfg):
     ips = [ip for _, ip in dns_listen(cfg)]
     lines = [DNS_MARK, "# Generated by pve-gateway %s - managed on the Network tab; changes here are overwritten." % VERSION,
              "listen-address=%s" % ",".join(ips), "bind-interfaces", "no-resolv", "no-hosts",
-             "domain-needed", "bogus-priv", "cache-size=%d" % d["cache_size"], "addn-hosts=%s" % dns_hosts_path()]
+             "domain-needed", "bogus-priv", "cache-size=%d" % d["cache_size"], "addn-hosts=%s" % dns_hosts_path(),
+             "user=%s" % dnsmasq_user()]
     lines += ["server=%s" % s for s in d["upstream"]]
     for f in d["forwards"]:  # also reverse zones, e.g. 10.in-addr.arpa
         lines += ["server=/%s/%s" % (f["domain"], s) for s in f["servers"]]
@@ -6173,12 +6334,15 @@ def apply_dns(new, old=None, user="system", what="config change"):
         if new["dns"]["enabled"]:
             log("[dry-run] would write %s:\n%s" % (dns_conf_path(), build_dns(new).rstrip()))
         return None
+    legacy = ("dns-server/dnsmasq.conf", "dns-server/hosts")  # 1.22.1 and older
     if not new["dns"]["enabled"]:
-        if os.path.exists(dns_conf_path()) or dns_unit_state() in ("active", "failed"):
+        if os.path.exists(host_path(dns_conf_path())) or os.path.exists(os.path.join(CONF_DIR, legacy[0])) or \
+                dns_unit_state() in ("active", "failed"):
             run(["systemctl", "disable", "--now", DNS_UNIT])
-            for p in (dns_conf_path(), dns_hosts_path()):
+            for p in (host_path(dns_conf_path()), host_path(dns_hosts_path())):
                 if os.path.exists(p):
                     os.remove(p)
+            dnsmasq_legacy_cleanup(*legacy)
             log("%s: stopped the DNS server (%s)" % (user, what))
         return None
     if not dnsmasq_present():
@@ -6187,12 +6351,17 @@ def apply_dns(new, old=None, user="system", what="config change"):
     if _read(up) != dns_unit_text():
         atomic_write(up, dns_unit_text(), 0o644)
         run(["systemctl", "daemon-reload"])
-    conf, hosts = build_dns(new), dns_hosts_text(new)
-    cur_conf, cur_hosts, state = _read(dns_conf_path()), _read(dns_hosts_path()), dns_unit_state()
-    if conf == cur_conf and hosts == (cur_hosts or "") and state == "active":
+    conf, hosts, hp = build_dns(new), dns_hosts_text(new), dns_hosts_path()
+    cur_conf, cur_hosts, state = _read(host_path(dns_conf_path())), _read(host_path(hp)), dns_unit_state()
+    if conf == cur_conf and hosts == (cur_hosts or "") and state == "active" and dnsmasq_load_state(DNS_UNIT, hp)[0] != "fail":
         return None
-    atomic_write(dns_hosts_path(), hosts, 0o644, 0o700)
-    atomic_write(dns_conf_path(), conf, 0o644, 0o700)
+    dnsmasq_dir("dns")
+    atomic_write(host_path(hp), hosts, 0o644, 0o755)
+    atomic_write(host_path(dns_conf_path()), conf, 0o644, 0o755)
+    err = dnsmasq_read_error(hp)
+    if err:
+        return "the DNS server (user %s) can't read its names: %s - see Debug > checks" % (dnsmasq_user(), err)
+    t0 = time.time()
     if conf == cur_conf and state == "active":
         rc, out = run(["systemctl", "reload", DNS_UNIT])
         action = "reloaded its names"
@@ -6207,6 +6376,10 @@ def apply_dns(new, old=None, user="system", what="config change"):
         why = out.strip()[-200:] or state
         return ("the DNS server did not start (%s): %s" % (why, j.splitlines()[-1])) if j else \
             "the DNS server did not start (%s)" % why
+    ls, line = dnsmasq_wait_load(DNS_UNIT, hp, t0)
+    if ls == "fail":  # it still forwards, so it stays up - but the change did not work
+        return "the DNS server is running without its local names: %s" % line
+    dnsmasq_legacy_cleanup(*legacy)
     log("%s: DNS server %s (%s)" % (user, action, what))
     return None
 
@@ -6304,6 +6477,7 @@ def dns_checks(add, cfg):
         add("DNS server", "fail", "the instance is %s - see Debug > DNS server; journal: %s" % (
             s["state"], (s["journal"].splitlines() or ["(empty)"])[-1]))
         return
+    dnsmasq_file_check(add, "DNS server: local names", DNS_UNIT, dns_hosts_path())
     if not s["listen"]:
         add("DNS server", "fail", "none of %s has an IPv4 address - guests can't reach it" % ", ".join(d["bridges"]))
         return
@@ -8364,11 +8538,11 @@ def serve(cfg):
         err = apply_bridge_ips(cfg, None, "system", "startup")
         if err:
             log(err, "error")
-    if cfg["dhcp"]["networks"] or os.path.isdir(os.path.join(CONF_DIR, "dhcp")):
+    if cfg["dhcp"]["networks"] or os.path.isdir(os.path.join(CONF_DIR, "dhcp")) or os.path.isdir(host_path(os.path.join(DNSMASQ_DIR, "dhcp"))):
         err = apply_dhcp(cfg, None, "system", "startup")  # running, unchanged instances are left alone
         if err:
             log(err, "error")
-    if cfg["dns"]["enabled"] or os.path.exists(dns_conf_path()):
+    if cfg["dns"]["enabled"] or os.path.exists(host_path(dns_conf_path())) or os.path.exists(os.path.join(CONF_DIR, "dns-server", "dnsmasq.conf")):
         err = apply_dns(cfg, None, "system", "startup")  # a running, unchanged server is left alone
         if err:
             log(err, "error")
@@ -10072,6 +10246,17 @@ I18N = {
     "{0}-{1}, {2} of {3} addresses leased, {4} reservation(s)": ["{0}-{1}, выдано адресов: {2} из {3}, резерваций: {4}", "{0}-{1}, {3} tadan {2} ta manzil berilgan, {4} ta rezerv"],
     "{0}-{1}, {2} of {3} addresses leased, {4} reservation(s) - the pool is almost full, make the range larger": ["{0}-{1}, выдано адресов: {2} из {3}, резерваций: {4} - пул почти заполнен, увеличьте диапазон", "{0}-{1}, {3} tadan {2} ta manzil berilgan, {4} ta rezerv - pul deyarli toʻla, diapazonni kattalashtiring"],
     "DHCP on {0}: other DHCP server": ["DHCP на {0}: другой DHCP-сервер", "{0} da DHCP: boshqa DHCP server"],
+    "DHCP on {0}: reservations": ["DHCP на {0}: резервирования", "{0} da DHCP: rezervatsiyalar"],
+    "DNS server: local names": ["DNS-сервер: локальные имена", "DNS server: mahalliy nomlar"],
+    "DHCP on {0}: dnsmasq (user {1}) can't read its reservations: {2} - see Debug > checks": ["DHCP на {0}: dnsmasq (пользователь {1}) не может прочитать резервирования: {2} - см. Отладка > проверки", "{0} da DHCP: dnsmasq ({1} foydalanuvchisi) rezervatsiyalarni oʻqiy olmayapti: {2} - Debug > tekshiruvlarga qarang"],
+    "DHCP on {0} was stopped: dnsmasq did not load its reservations ({1})": ["DHCP на {0} остановлен: dnsmasq не загрузил резервирования ({1})", "{0} da DHCP toʻxtatildi: dnsmasq rezervatsiyalarni yuklamadi ({1})"],
+    "the DNS server (user {0}) can't read its names: {1} - see Debug > checks": ["DNS-сервер (пользователь {0}) не может прочитать имена: {1} - см. Отладка > проверки", "DNS server ({0} foydalanuvchisi) nomlarni oʻqiy olmayapti: {1} - Debug > tekshiruvlarga qarang"],
+    "the DNS server is running without its local names: {0}": ["DNS-сервер работает без локальных имён: {0}", "DNS server mahalliy nomlarsiz ishlayapti: {0}"],
+    "dnsmasq (user {0}) can't read {1}: {2} - restart pve-gateway to repair the permissions": ["dnsmasq (пользователь {0}) не может прочитать {1}: {2} - перезапустите pve-gateway, чтобы исправить права", "dnsmasq ({0} foydalanuvchisi) {1} ni oʻqiy olmayapti: {2} - huquqlarni tuzatish uchun pve-gateway ni qayta ishga tushiring"],
+    "dnsmasq did not load {0}: {1} - restart pve-gateway to re-apply it": ["dnsmasq не загрузил {0}: {1} - перезапустите pve-gateway, чтобы применить заново", "dnsmasq {0} ni yuklamadi: {1} - qayta qoʻllash uchun pve-gateway ni qayta ishga tushiring"],
+    "dnsmasq has not logged loading {0} - restart pve-gateway to be sure it is in use": ["dnsmasq не сообщал о загрузке {0} - перезапустите pve-gateway, чтобы убедиться, что файл используется", "dnsmasq {0} yuklanganini xabar qilmagan - fayl ishlatilayotganiga ishonch hosil qilish uchun pve-gateway ni qayta ishga tushiring"],
+    "dnsmasq (user {0}) loaded {1}": ["dnsmasq (пользователь {0}) загрузил {1}", "dnsmasq ({0} foydalanuvchisi) {1} ni yukladi"],
+    "dnsmasq files (as user {0})": ["Файлы dnsmasq (от имени пользователя {0})", "dnsmasq fayllari ({0} foydalanuvchisi nomidan)"],
     "DHCP on {0}: DNS": ["DHCP на {0}: DNS", "{0} da DHCP: DNS"],
     "no DNS server for clients - edit the network and add one": ["для клиентов не задан DNS-сервер - измените сеть и добавьте его", "mijozlar uchun DNS server yoʻq - tarmoqni tahrirlab, uni qoʻshing"],
     # DHCP import / export
